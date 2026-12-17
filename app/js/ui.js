@@ -23,6 +23,7 @@
   var stack = [];
   var $ = function (id) { return document.getElementById(id); };
   var MAX_ROWS = 40;   // rendered rows per list: the main memory guard
+  var FIRST_ROWS = 7;  // rows drawn at once; the rest follow between frames
 
   // ---------------------------------------------------------------- stack
   ui.top = function () { return stack[stack.length - 1] || null; };
@@ -36,7 +37,14 @@
       $('overlay').appendChild(root);
       $('overlay').classList.remove('hidden');
     } else {
-      if (prev && prev.root && !prev.modal) prev.root.classList.add('hidden');
+      if (prev && prev.root && !prev.modal) {
+        // A covered view keeps its layout (style.css), so coming back to it is
+        // instant. It must not keep the keyboard, though.
+        var act = document.activeElement;
+        if (act && prev.root.contains(act)) act.blur();
+        prev.root.classList.add('hidden');
+        rowMarquee(null);
+      }
       $('main').appendChild(root);
     }
     stack.push(view);
@@ -140,6 +148,8 @@
   ui.onKey = function (e) {
     var k = ui.keyOf(e);
     if (!k) return;
+    lastKey = Date.now();
+    held = !!e.repeat;
     var top = ui.top();
     var handled = top && top.key ? top.key(k, e) : false;
     if (!handled && k === 'Back' && stack.length > 1) {
@@ -195,13 +205,65 @@
   };
 
   // ---------------------------------------------------------------- scrolling
-  function ensureVisible(box, item) {
+  // Smooth scrolling runs in the compositor, so it stays fluid while scripts
+  // work. scrollTop then lags behind: ui.at(box) is where the box is heading.
+  var lastKey = 0, held = false, SETTLE = 450;
+  ui.gliding = function (box) { return !!box._glideTo && Date.now() - box._glideAt < SETTLE; };
+  ui.at = function (box) { return ui.gliding(box) ? box._glideTo.y : box.scrollTop; };
+  ui.scrollTo = function (box, y, smooth) {
+    y = Math.max(0, Math.min(Math.round(y), box.scrollHeight - box.clientHeight));
+    var now = Date.now(), from = box.scrollTop;
+    // Very quick presses and long jumps go straight there: gliding would trail
+    // behind. (A held key repeats only every 150-300 ms here, so it glides.)
+    var fast = now - (box._movedAt || 0) < 90;
+    box._movedAt = now;
+    if (smooth && !fast && Math.abs(y - from) < box.clientHeight * 1.5) {
+      if (y === ui.at(box)) return;
+      box._glideTo = { y: y };
+      box._glideAt = now;
+      box.scrollTo({ top: y, behavior: 'smooth' });
+    } else {
+      box._glideTo = null;
+      box.scrollTop = y;
+    }
+  };
+
+  function ensureVisible(box, item, smooth) {
     if (!item) return;
-    var top = item.offsetTop, bottom = top + item.offsetHeight;
-    if (top < box.scrollTop) box.scrollTop = top;
-    else if (bottom > box.scrollTop + box.clientHeight) box.scrollTop = bottom - box.clientHeight;
+    var top = item.offsetTop, bottom = top + item.offsetHeight, at = ui.at(box), h = box.clientHeight;
+    // While a key is held, stay a row ahead so the selection never trails off.
+    if (smooth && held && h > 3 * item.offsetHeight) { top -= item.offsetHeight; bottom += item.offsetHeight; }
+    if (top < at) ui.scrollTo(box, top, smooth);
+    else if (bottom > at + h) ui.scrollTo(box, bottom - h, smooth);
   }
   ui.ensureVisible = ensureVisible;
+
+  // Background drawing waits for a pause between key presses and for a glide
+  // to finish. True: not now, try again soon.
+  ui.busy = function (box) { return Date.now() - lastKey < 90 || ui.gliding(box); };
+
+  // Take the selection mark off every child of box but el.
+  ui.unmark = function (box, el) {
+    var old = box.querySelectorAll('.sel');
+    for (var i = 0; i < old.length; i++) if (old[i] !== el && old[i].parentNode === box) old[i].classList.remove('sel');
+  };
+
+  // Make the children of `box` exactly `nodes`, in order, touching only what
+  // differs. Elements that stay are never detached, so they keep their layout
+  // and pictures.
+  ui.sync = function (box, nodes) {
+    var i, c, next, pass = box._pass = (box._pass || 0) + 1;
+    for (i = 0; i < nodes.length; i++) nodes[i]._pass = pass;
+    for (c = box.firstChild; c; c = next) {
+      next = c.nextSibling;
+      if (c._pass !== pass) box.removeChild(c);
+    }
+    c = box.firstChild;
+    for (i = 0; i < nodes.length; i++) {
+      if (nodes[i] === c) c = c.nextSibling;
+      else box.insertBefore(nodes[i], c);
+    }
+  };
 
   // ---------------------------------------------------------------- marquee
   // Scroll a name that does not fit to its end and back, twice, then rest (a
@@ -256,6 +318,8 @@
    *   filter             true: show a search box (local filter, or fetch(query))
    *   key(k, item, i)    extra keys -> true if handled
    *   empty              text when empty
+   *   idOf(item)         a stable id: its row is then kept across reloads
+   *   rest(item)         the selection stayed on this item for a moment
    *   modal              overlay panel (menus)
    */
   function List(opts) {
@@ -268,10 +332,11 @@
     this.all = opts.items || [];
     this.items = this.all;
     this.sel = 0;
-    this.start = 0;
     this.hasMore = false;
     this.loading = false;
     this.query = '';
+    this.els = {};      // row key -> {li, sig}: the rows in the DOM
+    this.start = this.end = 0;
   }
   ui.List = List;
 
@@ -324,7 +389,13 @@
     t.change.call(this, t.index);
   };
 
-  List.prototype.resume = function () { this.focus(); if (this.o.resume) this.o.resume.call(this); };
+  List.prototype.resume = function () {
+    this.focus();
+    this.hl = null;          // the long-name scroll starts again
+    if (this.dirty) this.render(); else this.highlight();
+    this.fillSoon();
+    if (this.o.resume) this.o.resume.call(this);
+  };
 
   List.prototype.reload = function (keepSel) {
     var self = this;
@@ -338,7 +409,7 @@
     // Only the newest load may fill the list: switching tabs or typing
     // starts a new one while a slow one (Archived reads every page) runs.
     var gen = this.gen = (this.gen || 0) + 1;
-    this.loadingMore = false;
+    this.loadingMore = this.stepOn = false;
     this.o.fetch.call(this, q, function (err, items, more) {
       if (gen !== self.gen || q !== self.query) return;
       self.loading = false;
@@ -387,32 +458,106 @@
     this.qTimer = setTimeout(function () { self.reload(true); }, 450);
   };
 
+  List.prototype.covered = function () { return this.root && this.root.classList.contains('hidden'); };
+
+  // Draw the rows around the selection. Unchanged rows stay as they are; a new
+  // list draws one screen now and the rest from fill().
   List.prototype.render = function () {
     var ul = this.ul, n = this.items.length;
+    if (this.covered()) { this.dirty = true; return; }   // resume() draws it
+    this.dirty = false;
     if (!this.loading) this.emptyEl.textContent = this.query ? 'No matches.' : val(this.o.empty, this) || 'Nothing here.';
     this.emptyEl.classList.toggle('hidden', n > 0);
     ul.classList.toggle('bare', !n);
-    // Render a window of MAX_ROWS around the selection.
-    var start = Math.max(0, Math.min(this.sel - (MAX_ROWS >> 1), n - MAX_ROWS));
-    this.start = start;
-    while (ul.lastChild && ul.lastChild !== this.wrap) ul.removeChild(ul.lastChild);
-    if (start > 0) ul.appendChild(Z.el('li', 'more', '↑ ' + start + ' more'));
-    var end = Math.min(n, start + MAX_ROWS);
-    for (var i = start; i < end; i++) ul.appendChild(this.rowEl(this.items[i], i));
-    if (end < n) ul.appendChild(Z.el('li', 'more', '↓ ' + (n - end) + ' more'));
-    else if (this.hasMore) ul.appendChild(Z.el('li', 'more', this.loadingMore ? 'Loading…' : '↓ more'));
+    var at = Math.max(0, this.sel), lo, hi;
+    if (this.modal) {       // a sheet is as tall as its rows: all at once
+      lo = Math.max(0, Math.min(at - (MAX_ROWS >> 1), n - MAX_ROWS));
+      hi = Math.min(n, lo + MAX_ROWS);
+    } else {
+      lo = Math.max(0, at - 3);
+      hi = Math.min(n, at + FIRST_ROWS);
+      while (lo > 0 && at - lo < MAX_ROWS >> 1 && this.els[this.keyAt(lo - 1)]) lo--;
+      while (hi < n && hi - at < MAX_ROWS >> 1 && this.els[this.keyAt(hi)]) hi++;
+    }
+    this.draw(lo, hi);
     this.highlight();
     if (this.o.rendered) this.o.rendered.call(this);
     ui.refresh();
   };
 
+  List.prototype.keyAt = function (i) {
+    var id = this.o.idOf ? this.o.idOf(this.items[i]) : null;
+    return id == null ? '#' + i : 'k' + id;
+  };
+
+  // Put rows lo..hi-1 in the DOM, keeping what is on screen where it is.
+  List.prototype.draw = function (lo, hi) {
+    var ul = this.ul, n = this.items.length, old = this.els, els = {}, nodes = [], i;
+    if (this.wrap) nodes.push(this.wrap);
+    for (i = lo; i < hi; i++) {
+      var r = this.o.row.call(this, this.items[i], i), key = this.keyAt(i);
+      if (els[key]) key += '#' + i;
+      var sig = JSON.stringify(r) + Z.settings.photos, e = old[key];
+      if (!e || e.sig !== sig) {
+        // Same person: keep the photo, so a new preview does not make it blink.
+        var keep = e && e.who === r.av + r.t + Z.settings.photos ? e.li.querySelector('.av') : null;
+        e = { li: this.rowEl(r, keep), sig: sig, who: r.av + r.t + Z.settings.photos };
+        if (i === this.sel) e.li.classList.add('sel');
+      }
+      if (e.li.dataset.i !== String(i)) e.li.dataset.i = i;
+      els[key] = e;
+      nodes.push(e.li);
+    }
+    if (hi === n && this.hasMore) {
+      if (!this.moreEl) this.moreEl = Z.el('li', 'more');
+      var label = this.loadingMore ? 'Loading…' : '↓ more';
+      if (this.moreEl.textContent !== label) this.moreEl.textContent = label;
+      nodes.push(this.moreEl);
+    }
+    // Rows added or dropped above the screen must not move it.
+    var ref = null, at = 0, was = 0;
+    if (this.hl && this.hl.parentNode === ul && nodes.indexOf(this.hl) >= 0) {
+      at = ui.at(ul);
+      if (at > 0) { ref = this.hl; was = ref.offsetTop; }
+    }
+    this.els = els;
+    this.start = lo;
+    this.end = hi;
+    ui.sync(ul, nodes);
+    if (ref && ref.offsetTop !== was) { ul._glideTo = null; ul.scrollTop = at + ref.offsetTop - was; }
+    this.fillSoon();
+  };
+
+  // Keep rows ready on both sides of the selection, a few per step.
+  List.prototype.fillSoon = function () {
+    var self = this;
+    clearTimeout(this.fillTimer);
+    if (this.modal) return;
+    this.fillTimer = setTimeout(function () { self.fill(); }, 30);
+  };
+  List.prototype.fill = function () {
+    var n = this.items.length, at = Math.max(0, this.sel), lo = this.start, hi = this.end;
+    var half = (MAX_ROWS >> 1) - 4, near = half >> 1;   // 4: one step
+    if (!this.root.parentNode || this.covered()) return;
+    var down = hi < n && hi - at < half, up = lo > 0 && at - lo < half;
+    if (!this.filling && !(down && hi - at < near) && !(up && at - lo < near)) return;
+    this.filling = down || up;
+    if (!this.filling) return;
+    if (ui.busy(this.ul)) return this.fillSoon();
+    if (down) hi = Math.min(n, hi + 2); else lo = Math.max(0, lo - 2);
+    if (hi - lo > MAX_ROWS) { if (down) lo = hi - MAX_ROWS; else hi = lo + MAX_ROWS; }
+    this.draw(lo, hi);
+    this.fillAvatars();
+  };
+
   // Row: [avatar] name ........ time
   //               preview ..... badge
-  List.prototype.rowEl = function (item, i) {
-    var r = this.o.row.call(this, item, i);
+  List.prototype.rowEl = function (r, avatar) {
     var li = Z.el('li', 'row' + (r.c ? ' ' + r.c : '') + (r.av ? ' has-av' : '') + (r.chev ? ' chev' : ''));
-    li.dataset.i = i;
-    if (r.av) li.appendChild(Z.avatar.el(r.av, r.t));
+    if (r.av) {
+      var a = li.appendChild(avatar || Z.avatar.el(r.av, r.t));
+      if (!avatar && Z.avatar.cached(r.av)) Z.avatar.fill(a);   // known: no need to wait
+    }
     if (r.check != null) li.appendChild(Z.el('span', 'mark many' + (r.check ? ' yes' : '')));
     var body = Z.el('div', 'body'), top = Z.el('div', 'top');
     top.appendChild(Z.el('span', 't', r.t));
@@ -437,25 +582,35 @@
 
   // Redraw one item in place (after an update).
   List.prototype.update = function (i) {
-    var old = this.ul.querySelector('li[data-i="' + i + '"]');
-    if (!old) return;
-    var li = this.rowEl(this.items[i], i);
-    if (i === this.sel) li.classList.add('sel');
-    this.ul.replaceChild(li, old);
-    if (i === this.sel) rowMarquee(li.querySelector('.t'));
+    if (i < this.start || i >= this.end || !this.items[i]) return;
+    this.draw(this.start, this.end);
+    this.highlight();
   };
 
-  List.prototype.highlight = function () {
-    var cur = this.ul.querySelector('li.sel');
-    if (cur) cur.classList.remove('sel');
+  List.prototype.highlight = function (smooth) {
+    var self = this;
     var li = this.ul.querySelector('li[data-i="' + this.sel + '"]');
-    if (li) { li.classList.add('sel'); ensureVisible(this.ul, li); }
+    ui.unmark(this.ul, li);
+    if (li) {
+      li.classList.add('sel');
+      if (!this.wrap || this.sel > 0) ensureVisible(this.ul, li, smooth);
+    }
     if (this.wrap) {
       this.wrap.classList.toggle('focused', this.sel < 0);
-      if (this.sel <= 0) this.ul.scrollTop = 0;
+      if (this.sel <= 0 && ui.at(this.ul) > 0) ui.scrollTo(this.ul, 0, smooth);
     }
-    rowMarquee(li && li.querySelector('.t'));
+    if (li !== this.hl || !li) {
+      this.hl = li;
+      rowMarquee(li && li.querySelector('.t'));
+    }
     this.fillAvatars();
+    if (this.o.rest) {
+      clearTimeout(this.restTimer);
+      this.restTimer = setTimeout(function () {
+        var it = self.current();
+        if (it && ui.top() === self && !document.hidden) self.o.rest.call(self, it);
+      }, 350);
+    }
   };
 
   // Profile photos only for rows on (or next to) the screen.
@@ -467,7 +622,7 @@
       var spans = self.ul.querySelectorAll('.av:not([data-done])');
       for (var k = 0; k < spans.length; k++) {
         var i = +spans[k].parentNode.dataset.i;
-        if (i >= self.sel - 6 && i <= self.sel + 6) Z.avatar.fill(spans[k]);
+        if (i >= self.sel - 8 && i <= self.sel + 8) Z.avatar.fill(spans[k]);
       }
     }, 250);
   };
@@ -477,29 +632,35 @@
     if (!n) return;
     var next = this.sel + d;
     if (next >= n) {
-      if (this.hasMore && this.o.more) return this.loadMore();
+      if (this.hasMore && this.o.more) return this.loadMore(true);
       next = this.modal || !this.o.noWrap ? 0 : n - 1;
     }
     if (next < 0) next = this.wrap ? -1 : this.hasMore ? 0 : n - 1;
     this.sel = next;
-    if (this.sel < this.start || this.sel >= this.start + MAX_ROWS) this.render();
-    else { this.highlight(); ui.refresh(); }
+    if (next >= 0 && (next < this.start || next >= this.end)) this.render();
+    else { this.highlight(true); ui.refresh(); this.fillSoon(); }
+    // Fetch the next page before the end comes into view.
+    if (d > 0 && next >= n - 8 && this.hasMore && this.o.more) this.loadMore(false);
   };
 
-  List.prototype.loadMore = function () {
+  // step: the user pressed Down on the last row, so move on to the new one.
+  List.prototype.loadMore = function (step) {
     var self = this;
+    if (step) this.stepOn = true;
     if (this.loadingMore) return;
     this.loadingMore = true;
-    this.render();
+    if (step) this.render();
     var gen = this.gen;
     this.o.more.call(this, function (err, items, more) {
       if (gen !== self.gen) return;   // the list was reloaded meanwhile
-      self.loadingMore = false;
-      if (err) { ui.fail('Load more', err); self.render(); return; }
+      var go = self.stepOn;
+      self.loadingMore = self.stepOn = false;
+      if (err) { if (go) ui.fail('Load more', err); self.render(); return; }
+      var n = self.items.length;
       self.hasMore = !!more;
       self.all = self.all.concat(items || []);
       self.items = self.localFilter(self.all);
-      if (items && items.length) self.sel++;
+      if (go && self.sel === n - 1 && self.items.length > n) self.sel++;
       self.render();
     });
   };

@@ -149,6 +149,7 @@
 
   function chatList(archived) {
     var cursor = null;
+    var paged = false;     // list.all is pages of chats (not a search or the archive)
     var cacheKey = 'chats';
     var home = !archived;
     var list = new ui.List({
@@ -178,6 +179,7 @@
           fetchArchived(q, function (err, items) {
             if (err) return cb(err);
             cursor = null;
+            paged = false;
             cb(null, sortChats(items), false);
           });
           return;
@@ -186,15 +188,25 @@
           // The daemon filters within the page it loads, so ask for a large one.
           net.request('list_chats', { limit: 400, query: q }, function (err, d) {
             if (err) return cb(err);
+            paged = false;
             cb(null, (d.chats || []).filter(visible).slice(0, 100).map(slim), false);
           }, 30000);
           return;
         }
         fetchPage(archived, null, function (err, items, next) {
           if (err) return cb(err);
-          cursor = next;
           if (!archived) Z.save(cacheKey, items.slice(0, PAGE));
-          cb(null, sortChats(items), !!next);
+          // Keep the pages below this one, so coming back from a chat far down
+          // the list does not lose the place.
+          var tail = [];
+          if (paged && next && list.all.length > items.length) {
+            var seen = {}, last = Infinity;
+            items.forEach(function (c) { seen[c.jid] = true; if (!c.is_pinned) last = Math.min(last, c.last_message_ts || 0); });
+            tail = list.all.filter(function (c) { return !seen[c.jid] && !c.is_pinned && (c.last_message_ts || 0) <= last; });
+          }
+          if (!tail.length) cursor = next;
+          paged = true;
+          cb(null, sortChats(items.concat(tail)), !!cursor);
         });
       },
       more: function (cb) {
@@ -208,6 +220,7 @@
         });
       },
       select: function (c) { Z.chat.open(c); },
+      rest: function (c) { Z.chat.prefetch(c); },
       center: 'Open',
       left: home ? { label: 'New chat', run: newMenu } : null,
       right: { label: 'ic:more', run: function (c) {

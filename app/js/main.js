@@ -6,7 +6,7 @@
   'use strict';
 
   var ui = Z.ui, net = Z.net;
-  Z.VERSION = '1.7.3';
+  Z.VERSION = '1.7.4';
 
   // ---------------------------------------------------------------- banner
   var linkProblem = '', waProblem = '', syncText = '', syncTimer = null;

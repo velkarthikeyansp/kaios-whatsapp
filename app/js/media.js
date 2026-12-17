@@ -32,6 +32,11 @@
     return base() + '/' + key + '?token=' + encodeURIComponent(typeof OXZ_TOKEN === 'undefined' ? '' : OXZ_TOKEN);
   };
 
+  // The daemon reads the account from the start of a media key ("a2-…") and
+  // takes the first account without one. After linking again the first is the
+  // retired one, and every photo would be refused with a 404.
+  function mine(key) { return net.account > 1 ? 'a' + net.account + '-' + key : key; }
+
   function safe(s) { return String(s || '').replace(/[^A-Za-z0-9_.-]/g, '_').replace(/^\.+/, '').slice(0, 90); }
 
   var EXT = {
@@ -266,11 +271,12 @@
     if (!avAskable(jid)) return;
     el.dataset.done = '1';
     av.get(jid, function (url) {
-      if (!url || !el.parentNode) return;
+      if (!url) return;
       var img = Z.el('img');
+      // The initials stay until the whole photo is there.
+      img.onload = function () { img.onload = null; el.appendChild(img); };
       img.onerror = function () { av.forget(jid); if (img.parentNode) img.parentNode.removeChild(img); };
       img.src = url;
-      el.appendChild(img);
     });
   };
 
@@ -284,10 +290,25 @@
     have[key] = size;
     Z.save('have', have);
   }
+
+  // Photo sizes, so a bubble has its final height before its photo is drawn.
+  var dims = Z.load('dims', {}), dimsOrder = Object.keys(dims), dimsTimer = null;
+  function keepDims(key, wh) {
+    if (!dims[key]) { dimsOrder.push(key); while (dimsOrder.length > 300) delete dims[dimsOrder.shift()]; }
+    dims[key] = wh;
+    clearTimeout(dimsTimer);
+    dimsTimer = setTimeout(function () { Z.save('dims', dims); }, 2000);
+  }
+  function fitPhoto(im, wh) {   // the limits .photo img has in style.css
+    var k = Math.min(1, 181 / wh[0], 150 / wh[1]);
+    im.style.width = Math.round(wh[0] * k) + 'px';
+    im.style.height = Math.round(wh[1] * k) + 'px';
+    im._sized = true;
+  }
   function dropHave(key) { delete have[key]; Z.save('have', have); }
   media.forgetAll = function () { have = {}; haveOrder = []; Z.save('have', have); };
 
-  media.keyOf = function (m) { return 'oz-' + safe(m.id); };
+  media.keyOf = function (m) { return mine('oz-' + safe(m.id)); };
 
   // The type to treat a message's media as. The daemon reports some videos
   // (and WhatsApp's GIFs, which are MP4s) with their thumbnail's type,
@@ -440,7 +461,16 @@
       if (media.has(m) && !m._tmp) {
         el = Z.el('div', 'photo');
         var im = Z.el('img');
-        im.onerror = function () { dropHave(media.keyOf(m)); if (im.parentNode) im.parentNode.removeChild(im); };
+        im.onerror = function () {      // the daemon cleared it: load it again
+          im.onerror = null;
+          dropHave(media.keyOf(m));
+          update();
+        };
+        var key = media.keyOf(m);
+        if (dims[key]) fitPhoto(im, dims[key]);
+        else im.addEventListener('load', function () {
+          if (im.naturalWidth) keepDims(key, [im.naturalWidth, im.naturalHeight]);
+        });
         im.src = media.thumbUrl(m);
         el.appendChild(im);
         return el;
@@ -994,7 +1024,7 @@
   // ---------------------------------------------------------------- sending
   // Stage bytes with the daemon. cb(err, path, key)
   media.stage = function (blob, name, cb) {
-    var key = 'u-' + (name ? safe(name) : Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36) + extOf(blob.type));
+    var key = mine('u-' + (name ? safe(name) : Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36) + extOf(blob.type)));
     if (blob.size > 64 * 1048576) return cb({ message: 'Files over 64 MB cannot be sent' });
     xhr('PUT', media.url(key), { body: blob, timeout: 300000 }, function (err) {
       if (err) return cb({ code: err.code, message: 'Upload to daemon failed (' + err.message + ')' });

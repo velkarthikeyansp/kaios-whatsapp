@@ -1,5 +1,5 @@
 {
-  "version": "1.7.3",
+  "version": "1.7.4",
   "name": "OxideZap",
   "description": "WhatsApp client for the local oxidezapd daemon",
   "launch_path": "/index.html",

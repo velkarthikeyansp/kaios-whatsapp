@@ -5,13 +5,17 @@
  * message; Up/Down then walk messages (long ones scroll first); Down past the
  * newest returns to the composer. Enter on a message opens its actions.
  *
- * Memory: only one chat is held, and at most WIN messages are in the DOM.
+ * Drawing: the messages on screen first, then more around them between frames.
+ * A message's element is kept until something in it changes.
+ *
+ * Memory: one chat is open, with at most WIN messages in the DOM. The newest
+ * page of a few recent chats is kept (RECENT), so those open at once.
  */
 (function () {
   'use strict';
 
   var ui = Z.ui, net = Z.net;
-  var PAGE = 30, WIN = 40;
+  var PAGE = 30, WIN = 40, RECENT = 5;
   var QUICK = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
   var EMOJI = QUICK.concat(['😀', '😊', '😉', '😍', '😘', '🤣',
     '🤔', '😎', '😭', '😡', '😴', '😅', '🥰', '😇', '🙄', '😬', '🤗', '😱',
@@ -32,6 +36,49 @@
 
   Z.chat.current = null;
 
+  // ---------------------------------------------------------------- recent chats
+  // The newest page per chat, for an instant first picture; opening a chat
+  // always asks the daemon again.
+  var recent = {}, recentOrder = [], asking = {};
+
+  function keepRecent(jid, msgs) {
+    forgetRecent(jid);
+    recent[jid] = msgs;
+    recentOrder.push(jid);
+    while (recentOrder.length > RECENT) delete recent[recentOrder.shift()];
+  }
+  function forgetRecent(jid) {
+    var i = recentOrder.indexOf(jid);
+    if (i >= 0) recentOrder.splice(i, 1);
+    delete recent[jid];
+  }
+
+  // The newest page. Opening a chat while its prefetch runs shares the answer.
+  function newest(jid, cb) {
+    if (asking[jid]) { asking[jid].push(cb); return; }
+    asking[jid] = [cb];
+    net.request('list_messages', { chat_jid: jid, limit: PAGE }, function (err, d) {
+      var w = asking[jid];
+      delete asking[jid];
+      if (!err) keepRecent(jid, (d.messages || []).slice());
+      w.forEach(function (f) { f(err, d); });
+    });
+  }
+
+  // The selection rests on this chat: it is likely the next one to open.
+  Z.chat.prefetch = function (c) {
+    if (net.ready && c && !recent[c.jid] && !asking[c.jid]) newest(c.jid, function () {});
+  };
+
+  Z.on('ev:message_received', function (m) {
+    var list = m && recent[m.chat_jid];
+    if (!list || m.kind === 'reaction') return;
+    for (var i = 0; i < list.length; i++) if (list[i].id === m.id) { list[i] = m; return; }
+    if (list.length < WIN) list.push(m); else forgetRecent(m.chat_jid);
+  });
+  Z.on('ev:message_revoked', function (d) { if (d) forgetRecent(d.chat_jid); });
+  Z.on('link', function (l) { if (l.state === 'closed') { recent = {}; recentOrder = []; } });
+
   function ChatView(chat, opts) {
     this.isChat = true;
     this.chat = chat;
@@ -45,6 +92,8 @@
     this.sel = -1;
     this.ws = 0;
     this.we = 0;
+    this.els = {};                // message id -> {el, sig, text}: what is in the DOM
+    this.days = {};
     this.mode = null;            // {type: 'reply'|'edit', msg}
     this.presence = '';
     this.title = chat.name || Z.names.get(chat.jid);
@@ -101,7 +150,17 @@
     Z.chat.current = this.jid;
     Z.notify.clear(this.jid);
 
-    this.box.appendChild(Z.el('p', 'hint', 'Loading…'));
+    // A photo of unknown size pushes the rest down when it arrives.
+    this.box.addEventListener('load', function (e) { self.photoIn(e.target); }, true);
+
+    if (recent[this.jid] && !this.opts.focusId) {
+      this.add(recent[this.jid]);
+      this.render();
+    } else {
+      setTimeout(function () {
+        if (self.msgs && !self.loaded && !self.box.firstChild) self.box.appendChild(Z.el('p', 'hint', 'Loading…'));
+      }, 300);
+    }
     this.load();
     this.focusComposer();
   };
@@ -115,6 +174,8 @@
     clearTimeout(this.typingTimer);
     clearTimeout(this.presenceTimer);
     clearTimeout(this.readTimer);
+    clearTimeout(this.fillTimer);
+    clearTimeout(this.renderTimer);
     if (this.rec) { this.rec.cancel(); this.rec = null; }
     Z.voice.stop();
     if (this.composing) this.sendPresence('paused');
@@ -122,26 +183,38 @@
     if (v && (!this.mode || this.mode.type !== 'edit')) Z.save('draft.' + this.jid, v);
     else { try { localStorage.removeItem('oxz.draft.' + this.jid); } catch (e) { /* ignore */ } }
     if (Z.chat.current === this.jid) Z.chat.current = null;
+    if (this.loaded) keepRecent(this.jid, this.msgs.filter(function (m) { return !m._tmp; }).slice(-PAGE));
     this.msgs = this.byId = null;
+    this.els = this.days = {};
   };
 
   ChatView.prototype.resume = function () {
     Z.chat.current = this.jid;
     Z.notify.clear(this.jid);
     if (this.sel < 0) this.focusComposer();
-    this.render();
+    this.render('keep');
   };
 
   // ---------------------------------------------------------------- loading
   ChatView.prototype.load = function () {
     var self = this;
     if (!net.ready) return;
-    net.request('list_messages', { chat_jid: this.jid, limit: PAGE }, function (err, d) {
+    newest(this.jid, function (err, d) {
       if (!self.msgs) return;
       if (err) { ui.fail('Messages', err); return; }
+      var old = self.msgs, oldById = self.byId, selId = self.selId(), fresh = d.messages || [], last = 0;
+      self.loaded = true;
       self.msgs = [];
       self.byId = {};
-      self.add(d.messages || []);
+      fresh.forEach(function (m) {
+        last = Math.max(last, m.timestamp_ms);
+        // Keep what the app itself knows about a message (votes, "edited").
+        if (oldById[m.id]) Z.each(oldById[m.id], function (k, v) { if (k.charAt(0) === '_' && !(k in m)) m[k] = v; });
+      });
+      self.add(fresh);
+      // Still being sent, or arrived while the answer was on its way.
+      self.add(old.filter(function (m) { return !self.byId[m.id] && (m._tmp || (m._live && m.timestamp_ms >= last)); }));
+      if (selId != null && self.indexOf(selId) >= 0) self.sel = self.indexOf(selId);
       self.cursor = d.next_cursor || null;
       self.hasOlder = !!self.cursor;
       if (self.opts.focusId) self.seek(self.opts.focusId, 8);
@@ -169,23 +242,29 @@
     Z.each(m, function (k, v) { old[k] = v; });
   };
 
-  ChatView.prototype.loadOlder = function () {
+  // step: the user is waiting at the top, so select the first new message.
+  ChatView.prototype.loadOlder = function (step) {
     var self = this;
-    if (!this.hasOlder || this.loadingOlder) return;
+    if (!this.hasOlder) return;
+    if (step) this.stepUp = true;
+    if (this.loadingOlder) return;
     this.loadingOlder = true;
-    this.render();
+    if (step) this.render('keep');
     var firstId = this.msgs.length ? this.msgs[0].id : null;
     net.request('list_messages', { chat_jid: this.jid, limit: PAGE, before: this.cursor }, function (err, d) {
       if (!self.msgs) return;
-      self.loadingOlder = false;
-      if (err) { ui.fail('Older messages', err); self.render(); return; }
+      var go = self.stepUp, selId = self.selId();
+      self.loadingOlder = self.stepUp = false;
+      if (err) { if (go) ui.fail('Older messages', err); self.render('keep'); return; }
       self.cursor = d.next_cursor || null;
       self.hasOlder = !!self.cursor && (d.messages || []).length > 0;
       self.add(d.messages || []);
       // Select the message just above the one that was first.
       var idx = self.indexOf(firstId);
-      self.sel = idx > 0 ? idx - 1 : 0;
-      self.render('up');
+      go = go && (self.sel <= 0 || selId === firstId);
+      if (go) self.sel = idx > 0 ? idx - 1 : 0;
+      else if (selId != null) self.sel = self.indexOf(selId);
+      self.render(go ? 'up' : 'keep');
     });
   };
 
@@ -209,6 +288,8 @@
     });
   };
 
+  ChatView.prototype.selId = function () { return this.sel >= 0 && this.msgs[this.sel] ? this.msgs[this.sel].id : null; };
+
   ChatView.prototype.indexOf = function (id) {
     if (id == null) return -1;
     for (var i = 0; i < this.msgs.length; i++) if (this.msgs[i].id === id) return i;
@@ -229,10 +310,12 @@
         }
       }
     }
-    var atEnd = this.sel < 0;
+    var selId = this.selId();
+    if (!known) m._live = true;
     this.add([m]);
+    if (selId != null) this.sel = this.indexOf(selId);
     if (known) this.updateOne(m.id);
-    else this.render(atEnd ? null : 'keep');
+    else this.render(selId == null ? 'glide' : 'keep');
     if (!m.from_me && !known) {
       if (this.group && this.presence) this.presence = '';
       this.markRead();
@@ -294,41 +377,117 @@
 
   // ---------------------------------------------------------------- rendering
   // how: null (follow the end / selection), 'up' / 'down' (align the
-  // selection for that direction), 'keep' (keep the scroll position).
+  // selection for that direction), 'keep' (keep the scroll position),
+  // 'glide' (scroll smoothly to the end).
+  // Draws what the screen needs; fill() adds the rest around it.
   ChatView.prototype.render = function (how) {
-    if (!this.box) return;
-    var box = this.box, msgs = this.msgs, n = msgs.length;
-    var keepTop = box.scrollTop;
+    if (!this.box || !this.msgs) return;
+    var n = this.msgs.length;
     if (this.sel >= n) this.sel = n - 1;
-    var start, end;
-    if (this.sel < 0) { end = n; start = Math.max(0, n - WIN); }
-    else {
-      start = Math.max(0, Math.min(this.sel - (WIN >> 1), n - WIN));
-      end = Math.min(n, start + WIN);
+    var at = this.sel < 0 ? n - 1 : this.sel;
+    var lo = Math.max(0, at), hi = Math.min(n, lo + 1), px, room = this.box.clientHeight || 240;
+    for (px = 0; lo > 0 && px < room; lo--) px += this.guess(lo - 1);
+    for (px = 0; hi < n && px < room; hi++) px += this.guess(hi);
+    while (lo > 0 && at - lo < WIN >> 1 && this.els[this.msgs[lo - 1].id]) lo--;
+    while (hi < n && hi - at < WIN >> 1 && this.els[this.msgs[hi].id]) hi++;
+    this.draw(lo, hi, how === 'glide');
+    this.highlight(how || 'down', false, how === 'keep');
+    ui.refresh();
+  };
+
+  // Rough height of a message, to decide how many to draw at once.
+  ChatView.prototype.guess = function (i) {
+    var m = this.msgs[i];
+    return 26 + 20 * Math.ceil((m.text || '').length / 30) + (m.media ? 60 : 0);
+  };
+
+  // Everything a bubble shows, except its text (compared on its own).
+  ChatView.prototype.sigOf = function (m, i) {
+    var q = m.reply_to_id && this.byId[m.reply_to_id];
+    return JSON.stringify([m.kind, m.status, m.timestamp_ms, m._edited, m._tmp, m.reactions, m.poll, m._votes, m.media,
+      m.media ? Z.media.has(m) : 0, this.tailed(i), this.group && !m.from_me ? Z.names.get(m.sender_jid) : 0,
+      q ? [q.from_me, q.kind, Z.names.get(q.sender_jid), (q.text || '').slice(0, 60)] : m.reply_to_id]);
+  };
+
+  // A redrawn bubble takes over the photo already on the screen.
+  function keepPhoto(el, old) {
+    var a = old && old.el.querySelector('.photo:not(.empty)'), b = a && el.querySelector('.photo:not(.empty)');
+    if (b && a.querySelector('img')) b.parentNode.replaceChild(a, b);
+    return el;
+  }
+
+  // Put messages lo..hi-1 in the DOM. The end (or the selected message) stays
+  // where it is on the screen.
+  ChatView.prototype.draw = function (lo, hi, glide) {
+    var box = this.box, msgs = this.msgs, n = msgs.length, old = this.els, els = {}, days = {}, nodes = [];
+    if (lo === 0 && (this.hasOlder || this.loadingOlder)) {
+      if (!this.olderEl) this.olderEl = Z.el('div', 'older');
+      var label = this.loadingOlder ? 'Loading…' : '↑ Older messages';
+      if (this.olderEl.textContent !== label) this.olderEl.textContent = label;
+      nodes.push(this.olderEl);
     }
-    this.ws = start;
-    this.we = end;
-    box.innerHTML = '';
-    if (start > 0 || this.hasOlder) {
-      box.appendChild(Z.el('div', 'older', this.loadingOlder ? 'Loading…' : '↑ Older messages'));
-    }
-    if (!n) box.appendChild(Z.el('p', 'hint', this.hasOlder ? '' : 'No messages yet. Say hi!'));
-    var prevDay = start > 0 ? Z.dayStart(msgs[start - 1].timestamp_ms) : null;
-    for (var i = start; i < end; i++) {
+    if (!n) nodes.push(Z.el('p', 'hint', this.hasOlder ? '' : 'No messages yet. Say hi!'));
+    var prevDay = lo > 0 ? Z.dayStart(msgs[lo - 1].timestamp_ms) : null, ref = null;
+    for (var i = lo; i < hi; i++) {
       var m = msgs[i], day = Z.dayStart(m.timestamp_ms);
       if (day !== prevDay) {
-        var d = Z.el('div', 'day');
-        d.appendChild(Z.el('span', '', Z.day(m.timestamp_ms)));
-        box.appendChild(d);
+        var text = Z.day(m.timestamp_ms), d = this.days[day];
+        if (!d || d.textContent !== text) { d = Z.el('div', 'day'); d.appendChild(Z.el('span', '', text)); }
+        days[day] = d;
+        nodes.push(d);
         prevDay = day;
       }
-      box.appendChild(this.msgEl(m, i));
+      var sig = this.sigOf(m, i), e = old[m.id];
+      if (!e || e.sig !== sig || e.text !== m.text) {
+        e = { el: keepPhoto(this.msgEl(m, i), e), sig: sig, text: m.text };
+        if (i === this.sel) e.el.classList.add('sel');
+      } else if (e.el.parentNode === box && (!ref || i === this.sel)) ref = e.el;
+      if (e.el.dataset.i !== String(i)) e.el.dataset.i = i;
+      els[m.id] = e;
+      nodes.push(e.el);
     }
-    if (end < n) box.appendChild(Z.el('div', 'older', '↓ ' + (n - end) + ' newer'));
-    if (this.sel < 0) box.scrollTop = box.scrollHeight;
-    else if (how === 'keep') box.scrollTop = keepTop;
-    this.highlight(how || 'down');
-    ui.refresh();
+    var at = ui.at(box), was = ref ? ref.offsetTop : 0, near = this.we > this.ws && box.scrollHeight - at < box.clientHeight * 2;
+    this.els = els;
+    this.days = days;
+    this.ws = lo;
+    this.we = hi;
+    ui.sync(box, nodes);
+    if (ref && ref.offsetTop !== was) { box._glideTo = null; at += ref.offsetTop - was; box.scrollTop = at; }
+    if (this.sel < 0) ui.scrollTo(box, box.scrollHeight, glide && near);
+    this.fillSoon();
+  };
+
+  // Keep messages ready on both sides, so moving never waits for layout.
+  ChatView.prototype.fillSoon = function () {
+    var self = this;
+    clearTimeout(this.fillTimer);
+    this.fillTimer = setTimeout(function () { self.fill(); }, 30);
+  };
+  ChatView.prototype.fill = function () {
+    if (!this.msgs || this.root.classList.contains('hidden')) return;
+    var n = this.msgs.length, at = this.sel < 0 ? n - 1 : this.sel, lo = this.ws, hi = this.we, px;
+    var half = (WIN >> 1) - 4, near = half >> 1;   // 4: the most one step adds
+    var up = lo > 0 && at - lo < half, down = hi < n && hi - at < half;
+    if (!this.filling && !(up && at - lo < near) && !(down && hi - at < near)) return;
+    this.filling = up || down;
+    if (!this.filling) return;
+    if (ui.busy(this.box)) return this.fillSoon();
+    if (up && (!down || at - lo <= hi - at)) {
+      for (px = 0, up = 0; lo > 0 && up < 4 && px < 400; up++) px += this.guess(--lo);
+      if (hi - lo > WIN) hi = lo + WIN;
+    } else {
+      for (px = 0, down = 0; hi < n && down < 4 && px < 400; down++) px += this.guess(hi++);
+      if (hi - lo > WIN) lo = hi - WIN;
+    }
+    this.draw(lo, hi);
+  };
+
+  ChatView.prototype.photoIn = function (im) {
+    if (!this.msgs || !im || im.tagName !== 'IMG' || im._sized) return;
+    im._sized = true;
+    var box = this.box, sel = this.selEl();
+    if (this.sel < 0) ui.scrollTo(box, box.scrollHeight);
+    else if (sel && im.parentNode.parentNode.parentNode.offsetTop < sel.offsetTop) ui.scrollTo(box, ui.at(box) + im.offsetHeight);
   };
 
   // First of a run from one sender (or of a day): gets a tail and a name.
@@ -431,32 +590,36 @@
     this.renderTimer = setTimeout(function () { if (self.msgs) self.render('keep'); }, 300);
   };
 
+  // Redraw one message (also for what its signature does not cover, such as a
+  // voice message's progress).
   ChatView.prototype.updateOne = function (id) {
-    var i = this.indexOf(id);
-    if (i < this.ws || i >= this.we) return;
-    var old = this.box.querySelector('.msg[data-i="' + i + '"]');
-    if (!old) return;
-    var el = this.msgEl(this.msgs[i], i);
+    var i = this.msgs ? this.indexOf(id) : -1, e = this.els[id];
+    if (i < 0 || !e || !e.el.parentNode) return;
+    var m = this.msgs[i], box = this.box, el = keepPhoto(this.msgEl(m, i), e), sel = this.selEl(), was = sel ? sel.offsetTop : 0;
     if (i === this.sel) el.classList.add('sel');
-    this.box.replaceChild(el, old);
+    box.replaceChild(el, e.el);
+    this.els[id] = { el: el, sig: this.sigOf(m, i), text: m.text };
+    if (this.sel < 0) { if (!ui.gliding(box)) ui.scrollTo(box, box.scrollHeight); }
+    else if (i !== this.sel && sel && sel.offsetTop !== was) ui.scrollTo(box, ui.at(box) + sel.offsetTop - was);
   };
 
   ChatView.prototype.selEl = function () {
-    return this.sel < 0 ? null : this.box.querySelector('.msg[data-i="' + this.sel + '"]');
+    var e = this.sel >= 0 && this.msgs[this.sel] && this.els[this.msgs[this.sel].id];
+    return e ? e.el : null;
   };
 
-  ChatView.prototype.highlight = function (dir) {
-    var cur = this.box.querySelector('.msg.sel');
-    if (cur) cur.classList.remove('sel');
+  ChatView.prototype.highlight = function (dir, smooth, still) {
     var el = this.selEl();
+    ui.unmark(this.box, el);
     if (!el) return;
     el.classList.add('sel');
     var m = this.msgs[this.sel];
     if (m.kind === 'poll' && m.poll && Date.now() - (m._votesAt || 0) > 5000) this.loadVotes(m);
-    var box = this.box, top = el.offsetTop, bottom = top + el.offsetHeight, h = box.clientHeight;
-    if (top >= box.scrollTop && bottom <= box.scrollTop + h) return;
+    if (still) return;
+    var box = this.box, top = el.offsetTop, bottom = top + el.offsetHeight, h = box.clientHeight, at = ui.at(box);
+    if (top >= at && bottom <= at + h) return;
     // Moving up shows a message's end first; moving down shows its start.
-    box.scrollTop = dir === 'up' ? Math.max(top - 4, bottom - h + 4) : top - 4;
+    ui.scrollTo(box, dir === 'up' ? Math.max(top - 4, bottom - h + 4) : top - 4, smooth);
   };
 
   // ---------------------------------------------------------------- navigation
@@ -464,13 +627,16 @@
   // change to input.value.
   ChatView.prototype.fit = function () {
     var input = this.input, rem = parseFloat(document.documentElement.style.fontSize) || 10;
-    var line = 2.2 * rem;
-    input.style.height = 'auto';
-    var lines = Math.max(1, Math.round((input.scrollHeight - rem) / line));
+    var line = 2.2 * rem, lines = 1;
+    if (input.value) {       // measuring costs a layout of the whole screen
+      input.style.height = 'auto';
+      lines = Math.max(1, Math.round((input.scrollHeight - rem) / line));
+    }
+    var grew = lines !== this.lines;
     this.lines = lines;
     input.style.height = 3.4 * rem + (Math.min(lines, 3) - 1) * line + 'px';
     input.style.overflowY = lines > 3 ? 'auto' : 'hidden';
-    if (this.sel < 0) this.box.scrollTop = this.box.scrollHeight;
+    if (this.sel < 0 && grew) ui.scrollTo(this.box, this.box.scrollHeight);
   };
 
   // Up inside wrapped text moves the cursor; from the first line (the cursor
@@ -499,35 +665,41 @@
   ChatView.prototype.up = function () {
     var n = this.msgs.length;
     if (this.sel < 0) {
-      if (!n) { this.loadOlder(); return; }
+      if (!n) { this.loadOlder(true); return; }
       this.blurComposer();
       this.sel = n - 1;
-      this.highlight('up');
+      this.highlight('up', true);
       ui.refresh();
       return;
     }
     var el = this.selEl(), box = this.box;
-    if (el && el.offsetTop < box.scrollTop - 2) { box.scrollTop -= Math.round(box.clientHeight * 0.6); return; }
-    if (this.sel === 0) { this.loadOlder(); return; }
+    var at = ui.at(box);
+    if (el && el.offsetTop < at - 2) { ui.scrollTo(box, at - box.clientHeight * 0.6, true); return; }
+    if (this.sel === 0) { this.loadOlder(true); return; }
     this.sel--;
-    if (this.sel < this.ws) this.render('up'); else { this.highlight('up'); ui.refresh(); }
+    if (this.sel < this.ws) this.render('up');
+    else { this.highlight('up', true); ui.refresh(); this.fillSoon(); }
+    // Fetch the next page before the top comes into view.
+    if (this.sel < 10) this.loadOlder(false);
   };
 
   ChatView.prototype.down = function () {
     if (this.sel < 0) return;
     var el = this.selEl(), box = this.box;
-    if (el && el.offsetTop + el.offsetHeight > box.scrollTop + box.clientHeight + 2) {
-      box.scrollTop += Math.round(box.clientHeight * 0.6);
+    var at = ui.at(box);
+    if (el && el.offsetTop + el.offsetHeight > at + box.clientHeight + 2) {
+      ui.scrollTo(box, at + box.clientHeight * 0.6, true);
       return;
     }
     if (this.sel >= this.msgs.length - 1) { this.toComposer(); return; }
     this.sel++;
-    if (this.sel >= this.we) this.render('down'); else { this.highlight('down'); ui.refresh(); }
+    if (this.sel >= this.we) this.render('down');
+    else { this.highlight('down', true); ui.refresh(); this.fillSoon(); }
   };
 
   ChatView.prototype.toComposer = function () {
     this.sel = -1;
-    this.render();
+    this.render('glide');
     this.focusComposer();
   };
 
@@ -739,7 +911,7 @@
     this.setMode(null);
     this.add([temp]);
     this.sel = -1;
-    this.render();
+    this.render('glide');
     net.request('send_text', params, function (err, d) { self.settle(temp, err, d); }, 30000);
   };
 
@@ -808,6 +980,8 @@
       return;
     }
     delete this.byId[temp.id];
+    this.els[d.id] = this.els[temp.id];
+    delete this.els[temp.id];
     temp.id = d.id;
     temp._tmp = false;
     temp.timestamp_ms = d.timestamp_ms || temp.timestamp_ms;
@@ -868,7 +1042,7 @@
       this.sel >= 0 ? { label: 'Jump to latest', run: function () { self.toComposer(); } } : null,
       this.hasOlder ? { label: 'Load older messages', run: function () {
         self.sel = self.msgs.length ? 0 : -1;
-        self.loadOlder();
+        self.loadOlder(true);
       } } : null,
       this.mode ? { label: 'Cancel ' + this.mode.type, run: function () { self.setMode(null); } } : null
     ].concat(Z.chats.actions(chat, function (fields) {

@@ -136,10 +136,29 @@ up to 600. Contact info says "Not shared" only when an answer had no number.
 `get_profile` asks WhatsApp's servers, which refuse after too many (429): photo
 lookups then pause for 15 minutes.
 
+## Smoothness
+
+Laying out text is the slow part on this phone (about 30 ms for one 2,000-character
+message), so the app avoids repeating it:
+
+- **Rows and bubbles are reused.** Each has a signature of what it shows; a redraw
+  touches only those that changed (`List.draw`, `ChatView.draw`, `ui.sync`). Put
+  anything new that a row or bubble shows into `row()` or `sigOf()`, or it will not update.
+- **The screen first.** A list or chat draws what is visible, then `fill()` adds
+  the rest a few at a time, pausing while keys are pressed.
+- **Ahead of time.** Resting on a chat for 0.35 s fetches its newest messages; the
+  next page of chats or older messages is fetched before you reach the end.
+- **Smooth scrolling** is Gecko's own (`scrollTo` with `behavior: 'smooth'`), done in
+  the compositor. `scrollTop` lags during it: read `ui.at(box)` and move with
+  `ui.scrollTo`. Very quick presses and long jumps scroll at once.
+- **Nothing pops in or jumps:** photos replace the initials once loaded, and photo
+  sizes are remembered (`dims`), so a bubble has its final height from the start.
+
 ## Memory budget
 
-At most 40 list rows or messages are rendered at a time, and only one open
-chat is held in memory. Names are cached up to 300 and profile-photo links
+At most about 40 list rows or messages are rendered at a time. One chat is open
+at a time, and the newest page (30 messages) of the last 5 chats is kept as data,
+so those open at once. Names are cached up to 300 and profile-photo links
 up to 300. The app loads no fonts or frameworks.
 
 Images are always drawn small, and Gecko 48 decodes them at the drawn size

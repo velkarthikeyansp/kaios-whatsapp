@@ -364,3 +364,6 @@ main { flex: 1; position: relative; overflow: hidden; }
 #toast { position: absolute; top: 0; left: 0; right: 0; background: var(--toast); color: var(--toast-text); text-align: center;
   padding: 0.8rem 1rem; font-size: 1.5rem; z-index: 10; animation: drop 0.2s ease-out; }
 .hidden { display: none !important; }
+/* A covered view stays as it is under the new one (every view has a solid
+   background): hiding it would restyle and lay out the whole list both ways. */
+.view.hidden { display: flex !important; }
