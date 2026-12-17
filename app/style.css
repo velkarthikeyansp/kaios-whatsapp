@@ -1,0 +1,366 @@
+/* OxideZap for KaiOS: solid-telekram's layout (tabs, search in the list, a
+   header with photo and status) built from Signal's elements (bubbles, ticks,
+   switches) in WhatsApp's colours. 240x320, D-pad + soft keys. Sheets and toasts
+   slide in; nothing else moves but a blinking dot while recording. Images are
+   always drawn small, so Gecko decodes them small.
+   Sizes are in rem (1rem = 10px at the normal text size; main.js sets it), except
+   fixed drawings. Colours that differ between themes are variables. */
+/* ------------------------------------------------------------ themes */
+:root {
+  --bg: #fff; --text: #323232; --text2: #6a6a6a; --strong: #000; --hint: #747474;
+  --hdr: #008069; --sk: #ccc; --sk-text: #323232; --danger: #e53935;
+  --field: #fff; --sheet: #fff; --sheet-title: #e6e6e6; --section: #e6e6e6; --cell-sel: #b9e6d6;
+  --chat: #efeae2; --in: #fff; --out: #d9fdd3; --meta: #667781;
+  --note-text: #54656f; --quote-in: #f0f0f0; --wave: #b3b3b3;
+  --accent: #008069; --fg-accent: #008069; --line: rgba(0, 0, 0, 0.12); --bar: #fff; --read: #1c9fdc;
+  --code: #008069; --code-bg: #e7f6f2; --toast: #333; --toast-text: #fff;
+}
+:root.dark {
+  --bg: #111b21; --text: #e9edef; --text2: #9aa8b1; --strong: #fff; --hint: #9aa8b1;
+  --hdr: #1f2c34; --sk: #000; --sk-text: #fff; --danger: #ff7a85;
+  --field: #2a3942; --sheet: #233138; --sheet-title: #18242b; --section: #1f2c34; --cell-sel: #0b5345;
+  --chat: #0b141a; --in: #202c33; --out: #005c4b; --meta: #a9b8bf;
+  --note-text: #a9b8bf; --quote-in: #2a3942; --wave: #6b7c85;
+  --accent: #008069; --fg-accent: #00a884; --line: rgba(255, 255, 255, 0.12); --bar: #1f2c34; --read: #53bdeb;
+  --code: #53dcb4; --code-bg: #103529; --toast: #e9edef; --toast-text: #111b21;
+}
+* { box-sizing: border-box; }
+:focus { outline: none; }
+html { font-size: 10px; }
+html, body { margin: 0; height: 100%; overflow: hidden; }
+body {
+  font-family: "Open Sans", Roboto, sans-serif; font-size: 1.6rem; line-height: 1.4;
+  background: var(--bg); color: var(--text); display: flex; flex-direction: column;
+}
+
+/* ------------------------------------------------------------ header */
+#hdr { flex: none; height: 4.2rem; padding: 0 1rem; background: var(--hdr); color: #fff; display: flex; align-items: center; }
+#hdr.plain { height: 2.8rem; }
+#hdr.none, #hdr.plain #hdr-sub { display: none; }
+#hdr-av { position: relative; flex: none; width: 3.2rem; height: 3.2rem; margin-right: 0.8rem; }
+#hdr-av .av { left: 0; top: 0; margin: 0; width: 3.2rem; height: 3.2rem; line-height: 3.2rem; font-size: 1.3rem; }
+#hdr-av .av img { width: 3.2rem; height: 3.2rem; }
+#hdr-text { flex: 1; overflow: hidden; }
+#hdr-title { font-size: 1.6rem; line-height: 2rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#hdr.plain #hdr-title { font-size: 1.7rem; line-height: 2.8rem; text-align: center; }
+#hdr-sub { font-size: 1.2rem; line-height: 1.5rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0.9; }
+#warn { flex: none; background: #f7b538; color: #323232; font-size: 1.2rem; padding: 1px 0.8rem;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+main { flex: 1; position: relative; overflow: hidden; }
+.view { position: absolute; top: 0; left: 0; right: 0; bottom: 0; display: flex; flex-direction: column; background: var(--bg); }
+
+/* ------------------------------------------------------------ soft keys */
+#sk {
+  flex: none; height: 3rem; display: flex; background: var(--sk); color: var(--sk-text);
+  font-size: 1.4rem; font-weight: 600; position: relative; z-index: 5;
+}
+#sk.black { background: #000; color: #fff; }
+#sk span { width: 33.33%; padding: 0.5rem; line-height: 2rem; white-space: nowrap; overflow: hidden; }
+#sk-c { text-align: center; text-transform: uppercase; font-weight: 700; font-size: 1.5rem; }
+#sk-r { text-align: right; }
+/* Icons drawn with CSS: no icon font to load. */
+.ic { display: inline-block; position: relative; vertical-align: middle; }
+.ic-add { width: 14px; height: 14px; }
+.ic-add:before, .ic-add:after { content: ""; position: absolute; background: currentColor; }
+.ic-add:before { left: 6px; top: 0; width: 2px; height: 14px; }
+.ic-add:after { left: 0; top: 6px; width: 14px; height: 2px; }
+.ic-more { width: 4px; height: 4px; border-radius: 2px; background: currentColor; margin: 0 4px;
+  box-shadow: 0 -6px 0 currentColor, 0 6px 0 currentColor; }
+.ic-down { width: 10px; height: 10px; border: solid currentColor; border-width: 0 2px 2px 0;
+  transform: rotate(45deg); margin: 0 4px 5px; }
+.ic-play { width: 0; height: 0; border-style: solid; border-width: 7px 0 7px 12px;
+  border-color: transparent transparent transparent currentColor; }
+.ic-pause { width: 12px; height: 14px; border: solid currentColor; border-width: 0 4px; }
+
+/* Line icons (Z.icon): drawn in the current text colour. */
+.svg { width: 1.6rem; height: 1.6rem; vertical-align: middle; fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
+.row .right .svg { width: 1.3rem; height: 1.3rem; margin: -2px 3px 0 0; }
+.cell .circle .svg { width: 26px; height: 26px; margin-top: -3px; }
+.vtile .size .svg { width: 12px; height: 12px; margin: -2px 3px 0 0; }
+.music-art .svg { width: 7.2rem; height: 7.2rem; color: #8696a0; }
+.recbar .svg { margin: -3px 4px 0 0; }
+/* A long name while it scrolls (ui.marquee). */
+.mq { text-overflow: clip !important; }
+
+/* ------------------------------------------------------------ lists */
+.list { list-style: none; margin: 0; padding: 0; flex: 1; overflow-y: auto; position: relative; }
+/* As Signal: tall rows, a hairline between them, the selected one filled. */
+.row { position: relative; display: flex; align-items: center; min-height: 4.8rem; padding: 0.6rem 1rem; border-bottom: 1px solid var(--line); }
+.row.has-av { padding-left: 6rem; min-height: 6rem; }
+.row .body { flex: 1; overflow: hidden; }
+.row .top, .row .bottom { display: flex; align-items: center; overflow: hidden; }
+.row .t { flex: 1; font-size: 1.7rem; line-height: 2.2rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row .s { flex: 1; color: var(--text2); font-size: 1.4rem; line-height: 1.9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row .right { flex: none; margin-left: 0.6rem; color: var(--text2); font-size: 1.2rem; }
+.row .badge { flex: none; margin-left: 0.6rem; background: var(--accent); color: #fff; border-radius: 1rem;
+  min-width: 2rem; height: 2rem; line-height: 2rem; padding: 0 0.6rem; font-size: 1.2rem; font-weight: 700; text-align: center; }
+.row.muted .badge { background: #7a7a7a; }
+.row.missed .s { color: var(--danger); }
+.row.chev { padding-right: 3rem; }
+.row.chev:after { content: ""; position: absolute; right: 15px; top: 50%; width: 9px; height: 9px; margin-top: -5px;
+  border: solid var(--text2); border-width: 0 2px 2px 0; transform: rotate(-45deg); }
+.row.sel { background: var(--accent); border-bottom-color: transparent; }
+.row.sel .t { color: #fff; }
+.row.sel .s, .row.sel .right { color: rgba(255, 255, 255, 0.85); }
+.row.sel .badge { background: #fff; color: var(--accent); }
+.row.sel.chev:after { border-color: #fff; }
+.switch { flex: none; position: relative; width: 3.4rem; height: 2rem; margin-left: 1rem; border-radius: 1rem; background: #8c8c8c; }
+.switch:after { content: ""; position: absolute; top: 0.2rem; left: 0.2rem; width: 1.6rem; height: 1.6rem; border-radius: 50%; background: #fff; }
+.switch.on { background: var(--accent); }
+.switch.on:after { left: 1.6rem; }
+.row.sel .switch { background: rgba(255, 255, 255, 0.4); }
+.row.sel .switch.on { background: #fff; }
+.row.sel .switch.on:after { background: var(--accent); }
+.list .more { color: var(--text2); text-align: center; font-size: 1.2rem; padding: 0.4rem; }
+.hint { color: var(--text2); text-align: center; padding: 3rem 2rem; margin: 0; font-size: 1.4rem; }
+
+/* Tabs, and the search box that heads the list */
+.tabs { flex: none; display: flex; padding: 0 0.3rem; background: var(--bar); overflow: hidden; white-space: nowrap; }
+.tab { flex: 1 1 auto; text-align: center; padding: 0.4rem 0.3rem 0.6rem; font-size: 1.3rem; line-height: 1.8rem; position: relative; color: var(--text2); }
+.tab.on { font-weight: 700; color: var(--text); }
+.tab.on:after { content: ""; position: absolute; left: 0.3rem; right: 0.3rem; bottom: 2px; height: 2px; border-radius: 2px; background: var(--fg-accent); }
+.list.bare { flex: none; }
+.search { padding: 0.8rem 1rem; position: relative; border-bottom: 1px solid var(--line); }
+.search.focused { background: var(--accent); }
+.filter, .prompt-input {
+  width: 100%; height: 3.6rem; border: 1px solid #8c8c8c; border-radius: 0.3rem; background: var(--field); color: var(--text);
+  font-family: inherit; font-size: 1em; padding: 0.4rem 1rem;
+}
+.search .filter { padding-left: 3.2rem; }
+.search:before { content: ""; position: absolute; left: 2rem; top: 1.9rem; width: 9px; height: 9px;
+  border: 2px solid #8c8c8c; border-radius: 50%; }
+.search:after { content: ""; position: absolute; left: calc(2rem + 10px); top: calc(1.9rem + 10px); width: 2px; height: 6px;
+  background: #8c8c8c; transform: rotate(-45deg); }
+
+/* ------------------------------------------------------------ avatars */
+.av { position: absolute; left: 1rem; top: 50%; margin-top: -2rem; width: 4rem; height: 4rem; border-radius: 2rem;
+  overflow: hidden; font-size: 1.5rem; font-weight: 600; line-height: 4rem; text-align: center; }
+.av img { position: absolute; left: 0; top: 0; width: 4rem; height: 4rem; }
+.big-av { display: block; width: 12rem; height: 12rem; margin: 1rem auto; border-radius: 6rem; background: #e6e6e6; }
+
+/* ------------------------------------------------------------ conversation */
+.chat-view { background: var(--chat); }
+.msgs { flex: 1; overflow-y: auto; padding: 0.4rem 0.8rem 0.8rem; position: relative; }
+.msg { display: flex; flex-direction: column; padding-top: 2px; }
+.msg.tailed { padding-top: 0.6rem; }
+/* No tail: one tight corner at the sender's side, as in Signal. The selected
+   message is filled, not outlined. */
+.bubble { align-self: flex-start; position: relative; max-width: 85%; padding: 0.6rem 1rem; background: var(--in);
+  border-radius: 1.6rem; border-bottom-left-radius: 0.4rem; font-size: 1.5rem; line-height: 2rem; word-wrap: break-word; }
+.msg.me .bubble { align-self: flex-end; background: var(--out); border-radius: 1.6rem; border-bottom-right-radius: 0.4rem; }
+.msg.sel .bubble, .msg.me.sel .bubble { background: var(--accent); color: #fff; }
+.msg .who { font-size: 1.2rem; line-height: 1.6rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 1px; }
+.msg.sel .who { color: #fff !important; }
+/* The side padding keeps letters that lean out (J, f) from being clipped. */
+.msg .text { white-space: pre-wrap; overflow: hidden; margin: 0 -3px; padding: 0 3px; }
+.msg .meta { float: right; margin: 0.4rem 0 0 0.8rem; font-size: 1.1rem; line-height: 1.6rem; color: var(--meta); white-space: nowrap; font-style: normal; }
+.msg .meta.below { float: none; display: block; margin: 2px 0 0; text-align: right; }
+.tick { width: 1.3rem; height: 1.3rem; margin-left: 0.4rem; vertical-align: -0.25rem; overflow: visible; fill: none; stroke: currentColor;
+  stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+.tick.two { width: 2.1rem; }
+.tick .dash { stroke-dasharray: 2.4 2; }
+.tick .disc { fill: currentColor; stroke: none; }
+.tick .cut { stroke: var(--out); stroke-width: 1.8; }
+.tick.read, .tick.played { color: var(--read); }
+.tick.failed { color: var(--danger); }
+.msg.gone .text { font-style: italic; opacity: 0.8; }
+.msg.system { align-items: center; }
+.msg.system .bubble, .day span { align-self: center; background: transparent; color: var(--note-text); font-size: 1.2rem; line-height: 1.6rem;
+  border-radius: 1.2rem; padding: 0.3rem 0.8rem; text-align: center; }
+.day { display: flex; justify-content: center; margin: 0.6rem 0 0; }
+.quote { background: rgba(127, 127, 127, 0.16); border-left: 0.3rem solid var(--fg-accent); border-radius: 0.4rem; overflow: hidden; margin: 2px 0 0.4rem; }
+.qbody { padding: 0.3rem 0.6rem; overflow: hidden; font-size: 1.2rem; line-height: 1.6rem; }
+.qwho { color: var(--fg-accent); font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.qtext { color: var(--note-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Everything inside the selected bubble turns white. */
+.msg.sel .meta, .msg.sel .tick, .msg.sel .qwho, .msg.sel .qtext, .msg.sel .dsize, .msg.sel .vtime, .msg.sel .n, .msg.sel .how { color: #fff; }
+.msg.sel .tick .cut { stroke: var(--accent); }
+.msg.sel .quote { border-color: #fff; background: rgba(255, 255, 255, 0.18); }
+.msg .poll { margin: 2px 0; padding: 0 2px; min-width: 15rem; }
+.poll .q { font-weight: 600; margin-bottom: 0.3rem; }
+.poll .opt { display: flex; align-items: center; padding: 2px 0; font-size: 1.4rem; }
+.poll .on { flex: 1; min-width: 0; word-wrap: break-word; }
+.poll .n { flex: none; margin-left: 0.8rem; color: var(--meta); font-size: 1.2rem; }
+.poll .how { color: var(--meta); font-size: 1.2rem; }
+/* Poll choices and checkbox rows: round = pick one, square = pick several. */
+.mark { flex: none; position: relative; width: 14px; height: 14px; margin-right: 8px; border: 2px solid var(--text2); border-radius: 50%; }
+.mark.many { border-radius: 3px; }
+.mark.yes { background: var(--fg-accent); border-color: var(--fg-accent); }
+.mark.yes:after { content: ""; position: absolute; left: 3px; top: 0; width: 3px; height: 6px;
+  border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.row.sel .mark, .msg.sel .mark { border-color: #fff; }
+.row.sel .mark.yes, .msg.sel .mark.yes { background: #fff; }
+.row.sel .mark.yes:after, .msg.sel .mark.yes:after { border-color: var(--accent); }
+.reacts { align-self: flex-start; margin: -0.4rem 0 0 0.8rem; background: var(--bar); border: 1px solid var(--line); border-radius: 1.2rem;
+  padding: 0 0.6rem; font-size: 1.3rem; line-height: 2rem; position: relative; }
+.msg.me .reacts { align-self: flex-end; margin: -0.4rem 0.8rem 0 0; }
+.older { text-align: center; color: var(--note-text); font-size: 1.1rem; padding: 2px; }
+
+/* Media inside bubbles */
+.photo { position: relative; margin: 0 -0.5rem 2px; border-radius: 1rem; overflow: hidden; background: #cfd4d6; min-width: 80px; }
+.photo img { display: block; margin: 0 auto; max-width: 181px; max-height: 150px; }
+.photo.empty { width: 176px; height: 120px; }
+.photo .dl, .vtile .play { position: absolute; left: 50%; top: 50%; width: 44px; height: 44px; margin: -22px 0 0 -22px;
+  border-radius: 22px; background: rgba(0, 0, 0, 0.5); }
+.photo .dl:before { content: ""; position: absolute; left: 17px; top: 10px; width: 8px; height: 8px;
+  border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.photo .dl:after { content: ""; position: absolute; left: 13px; top: 28px; width: 18px; height: 2px; background: #fff; }
+.photo .size, .vtile .size { position: absolute; left: 4px; bottom: 4px; background: rgba(0, 0, 0, 0.5); color: #fff;
+  font-size: 1.1rem; padding: 0 5px; border-radius: 8px; }
+.photo .busy { position: absolute; left: 0; right: 0; bottom: 4px; text-align: center; color: #fff; font-size: 1.1rem; }
+.vtile { position: relative; width: 176px; height: 104px; margin: 0 -0.5rem 2px; border-radius: 1rem; background: #1f2c33; }
+.vtile .play .ic-play { margin: 15px 0 0 17px; color: #fff; }
+.doc { display: flex; align-items: center; width: 166px; padding: 3px 2px 6px; }
+.doc .ext { flex: none; width: 40px; height: 40px; border-radius: 4px; background: #e2523f; color: #fff; font-size: 1.1rem;
+  font-weight: 700; line-height: 40px; text-align: center; margin-right: 8px; overflow: hidden; }
+.doc .ext.x-doc { background: #2a5699; }
+.doc .ext.x-xls { background: #1d7044; }
+.doc .ext.x-zip { background: #7a6a55; }
+.doc .ext.x-txt { background: #8c8c8c; }
+.doc .ext.x-apk { background: #3ddc84; }
+.doc .dbody { flex: 1; overflow: hidden; }
+.doc .dname { font-size: 1.4rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.doc .dsize { font-size: 1.1rem; color: var(--meta); }
+.voice { display: flex; align-items: center; width: 166px; padding: 4px 2px 12px; position: relative; }
+.voice .vbtn { flex: none; position: relative; width: 32px; height: 32px; border-radius: 16px; background: var(--fg-accent); color: #fff; margin-right: 8px; }
+.msg.sel .vbtn { background: #fff; color: var(--accent); }
+.msg.sel .wave i { background: rgba(255, 255, 255, 0.5); }
+.voice .vbtn .ic-play { position: absolute; left: 12px; top: 9px; border-width: 7px 0 7px 11px; }
+.voice .vbtn .ic-pause { position: absolute; left: 10px; top: 9px; }
+.voice .speed { position: absolute; left: 2px; top: 9px; width: 32px; height: 22px; line-height: 22px; border-radius: 11px;
+  background: #8c8c8c; color: #fff; font-size: 1.1rem; font-weight: 700; text-align: center; }
+.voice .wave { flex: 1; height: 20px; display: flex; align-items: center; }
+.voice .wave i { display: block; flex: 1; margin-right: 2px; background: var(--wave); border-radius: 1px; }
+.voice .wave i.on { background: var(--fg-accent); }
+.msg.sel .wave i.on { background: #fff; }
+.voice .vtime { position: absolute; left: 42px; bottom: 0; font-size: 1.1rem; color: var(--meta); }
+.music { display: flex; align-items: center; width: 166px; padding: 4px 2px 8px; }
+.music .note { flex: none; width: 40px; height: 40px; border-radius: 4px; background: #f58b3d; color: #fff;
+  font-size: 2.2rem; line-height: 40px; text-align: center; margin-right: 8px; }
+
+/* Composer */
+.textbox { flex: none; padding: 0.4rem 0.6rem; position: relative; background: var(--bar); border-top: 1px solid var(--line); }
+.composer { display: block; width: 100%; height: 3.4rem; border: 1px solid var(--line); border-radius: 0.3rem;
+  background: var(--field); color: var(--strong); font-family: inherit; font-size: 1.6rem; line-height: 2.2rem;
+  padding: 0.5rem 3.4rem 0.5rem 1rem; margin: 0; resize: none; overflow: hidden; }
+.textbox.focused .composer { border: 2px solid var(--fg-accent); padding-left: calc(1rem - 1px); }
+.composer::placeholder { color: var(--hint); }
+.composer::-moz-placeholder { color: var(--hint); opacity: 1; }
+.filter::-moz-placeholder { color: #8c8c8c; opacity: 1; }
+.textbox .mic { position: absolute; right: 1.2rem; top: 1.2rem; color: var(--text2); }
+.bar { flex: none; background: var(--bar); border-top: 1px solid var(--line); padding: 0.4rem 0.6rem 0; }
+.bar .qbody { border-left: 0.3rem solid var(--fg-accent); background: rgba(127, 127, 127, 0.16); }
+.bar .qtext { white-space: nowrap; }
+.recbar { flex: none; background: #e53935; color: #fff; text-align: center; font-size: 1.7rem; padding: 0.5rem; }
+.recbar .dot { display: inline-block; width: 1rem; height: 1rem; border-radius: 0.5rem; background: #fff; margin-right: 0.6rem;
+  animation: blink 0.6s infinite alternate; }
+.recbar.paused .dot { animation: none; opacity: 0.5; }
+@keyframes blink { from { opacity: 1; } to { opacity: 0.2; } }
+
+/* ------------------------------------------------------------ pages */
+/* Pages are .view roots (absolutely positioned, full height): do not give them
+   another position, or they grow to their content and stop scrolling. */
+.page { overflow-y: auto; }
+.kv { padding: 0.6rem 1rem; }
+.kv .k { color: var(--strong); }
+.kv .v { color: var(--text2); font-size: 0.875em; white-space: pre-wrap; word-wrap: break-word; }
+.section { background: var(--section); color: var(--text2); font-size: 1.4rem; font-weight: 600; padding: 0.3rem 1rem; margin: 1px 0 0; }
+.pre { font-size: 1rem; white-space: pre-wrap; word-break: break-all; margin: 0; padding: 0.4rem 0.6rem; color: var(--text); }
+
+/* ------------------------------------------------------------ overlays */
+#overlay { position: absolute; top: 0; bottom: 3rem; left: 0; right: 0; background: rgba(0, 0, 0, 0.75);
+  display: flex; flex-direction: column; justify-content: flex-end; z-index: 4; }
+.modal { background: var(--sheet); max-height: 100%; display: flex; flex-direction: column; animation: rise 0.15s ease-out; }
+@keyframes rise { from { transform: translateY(100%); } to { transform: translateY(0); } }
+@keyframes drop { from { transform: translateY(-100%); } to { transform: translateY(0); } }
+.modal.full { flex: 1; background: transparent; }
+.modal-title { flex: none; background: var(--sheet-title); color: var(--text); text-align: center; padding: 0.6rem 1rem; font-size: 1.7rem; line-height: 2.2rem; font-weight: 600;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.modal .list { max-height: 24rem; }
+.modal .row { min-height: 4.8rem; }
+.modal .note { margin: 0.6rem 1rem 0; color: var(--text2); font-size: 0.875em; }
+.modal .prompt-input { margin: 0.8rem 1rem; width: auto; }
+.confirm { margin: 0; padding: 1.4rem 1rem; }
+
+/* Insert menu and emoji picker: grids */
+.grid { position: relative; overflow-y: auto; display: flex; flex-wrap: wrap; padding: 2px; }
+.cell { width: 33.33%; padding: 4px 4px 3px; text-align: center; position: relative; }
+.cell.sel { background: var(--cell-sel); }
+.cell .circle { width: 48px; height: 48px; margin: 0 auto 3px; border-radius: 24px; color: #fff; font-size: 2.4rem; line-height: 48px; }
+.cell .label { font-size: 1.2rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.emoji-grid .cell { padding: 4px; }
+.emoji-grid .circle { background: var(--quote-in); color: var(--strong); width: 4.4rem; height: 4.4rem; line-height: 4.4rem; font-size: 2.6rem; margin: 0 auto; }
+.emoji-grid .num { position: absolute; right: 1rem; bottom: 0; font-size: 1.3rem; font-weight: 700; color: var(--text2); }
+
+/* Quick reactions: one row above the soft keys */
+.modal.react { background: transparent; padding: 0 0.6rem 1rem; }
+.rbar { display: flex; padding: 0.5rem; border-radius: 2.4rem; background: var(--sheet); }
+.rbar span { flex: 1; height: 3.2rem; line-height: 3.2rem; text-align: center; font-size: 2rem; border-radius: 1.6rem; color: var(--text2); }
+.rbar .mine { background: var(--cell-sel); }
+.rbar .sel { background: var(--accent); color: #fff; }
+
+/* Download prompt (documents) */
+.dlprompt { flex: 1; color: #fff; display: flex; flex-direction: column; justify-content: center; align-items: center;
+  text-align: center; padding: 1rem; }
+.dlprompt .fname { font-weight: bold; word-break: break-all; max-height: 4.2em; overflow: hidden; }
+.dlprompt .fsize { color: #aaa; font-size: 1.2rem; margin-top: 0.4rem; }
+.pbar { width: 90%; height: 0.8rem; border-radius: 0.4rem; background: rgba(140, 140, 140, 0.5); overflow: hidden; margin: 1.6rem 0 0.6rem; }
+.pbar i { display: block; height: 100%; width: 0; background: #25d366; }
+.pinfo { color: #aaa; font-size: 1.3rem; }
+
+/* Photo viewer, video and music players */
+.viewer { background: #000; overflow: hidden; align-items: center; justify-content: center; }
+.viewer.zoomed { overflow: auto; display: block; }
+.v-img { display: block; max-width: 100%; max-height: 100%; }
+.v-cap { position: absolute; left: 0; right: 0; bottom: 0; background: rgba(0, 0, 0, 0.6); color: #fff; font-size: 1.3rem; padding: 0.4rem 0.8rem; }
+.player { background: #000; color: #fff; }
+.player video { width: 100%; height: 100%; }
+.player .ctl { position: absolute; left: 0; right: 0; bottom: 0; padding: 0.8rem 1rem; background: rgba(0, 0, 0, 0.5); }
+.player .ptitle { font-size: 1.7rem; font-weight: 600; text-align: center; word-break: break-word; margin-bottom: 2px;
+  max-height: 2.8em; overflow: hidden; }
+.player .partist { font-size: 1.4rem; text-align: center; color: #ccc; margin-bottom: 0.6rem; }
+.timeline { height: 0.6rem; border-radius: 0.3rem; background: rgba(140, 140, 140, 0.5); overflow: hidden; }
+.timeline i { display: block; height: 100%; width: 0; background: #25d366; }
+.times { display: flex; font-size: 1.2rem; margin-top: 0.4rem; }
+.times span:last-child { margin-left: auto; }
+.music-art { position: absolute; top: 0; left: 0; right: 0; bottom: 8.4rem; display: flex; align-items: center;
+  justify-content: center; background: #1f2c33; }
+.pstate { position: absolute; top: 38%; left: 1.2rem; right: 1.2rem; text-align: center; font-size: 1.5rem; color: #fff; }
+.pstate.big { top: 34%; left: 50%; right: auto; width: 5.6rem; height: 5.6rem; margin-left: -2.8rem; border-radius: 50%;
+  background: rgba(0, 0, 0, 0.55); font-size: 2.6rem; line-height: 5.6rem; padding-left: 0.4rem; box-sizing: border-box; }
+.pstate.err { background: rgba(0, 0, 0, 0.7); padding: 1rem; border-radius: 0.6rem; font-size: 1.4rem; }
+.player .busy { position: absolute; top: 40%; left: 0; right: 0; text-align: center; color: #ccc; }
+
+/* ------------------------------------------------------------ link WhatsApp */
+.login { padding: 0.6rem 1.2rem; }
+.login p { margin: 0.8rem 0; }
+.login .lead { font-size: 1.7rem; font-weight: 600; color: var(--strong); }
+.login .hint { color: var(--text2); font-size: 1.4rem; padding: 0.6rem 0; }
+.login .err { color: var(--danger); font-size: 1.4rem; word-wrap: break-word; }
+.login .steps { margin: 2px 0 0.4rem; padding-left: 1.8rem; font-size: 1.2rem; }
+.login .steps li { margin: 0; }
+.login.code .lead { font-size: 1.5rem; margin: 0.6rem 0 2px; }
+.login.code .hint { margin: 2px 0; text-align: center; }
+.paircode { margin: 0.4rem 0; padding: 0.5rem 0; text-align: center; font-family: monospace; font-size: 3rem; font-weight: 700;
+  letter-spacing: 2px; color: var(--code); background: var(--code-bg); border-radius: 0.6rem; }
+
+/* ------------------------------------------------------------ voice call */
+.callview { background: #0b141a; color: #fff; align-items: center; padding-top: 3.4rem; text-align: center; }
+.callview .call-av { position: relative; left: auto; top: auto; margin: 0 auto 1.4rem; width: 9.6rem; height: 9.6rem;
+  border-radius: 4.8rem; line-height: 9.6rem; font-size: 4rem; display: block; overflow: hidden; }
+.callview .call-av img { width: 9.6rem; height: 9.6rem; }
+.call-name { font-size: 2rem; font-weight: 600; padding: 0 1.2rem; word-wrap: break-word; }
+.call-av.anon::before, .call-av.anon::after { content: ''; position: absolute; background: rgba(255,255,255,.85); }
+.call-av.anon::before { left: 3.4rem; top: 1.8rem; width: 2.8rem; height: 2.8rem; border-radius: 1.4rem; }
+.call-av.anon::after { left: 2.2rem; top: 5.2rem; width: 5.2rem; height: 2.8rem; border-radius: 2.6rem 2.6rem 0.6rem 0.6rem; }
+.call-sub { font-size: 1.4rem; color: #aaa; margin-top: 0.3rem; }
+.call-sub:empty { display: none; }
+.call-state { font-size: 1.6rem; color: #8bd3c3; margin-top: 1rem; }
+.call-extra { font-size: 1.4rem; color: #aaa; margin-top: 0.6rem; }
+
+/* ------------------------------------------------------------ toast */
+#toast { position: absolute; top: 0; left: 0; right: 0; background: var(--toast); color: var(--toast-text); text-align: center;
+  padding: 0.8rem 1rem; font-size: 1.5rem; z-index: 10; animation: drop 0.2s ease-out; }
+.hidden { display: none !important; }

@@ -1,0 +1,9 @@
+# oxidezapd: send the default device through plug so ALSA converts the
+# daemon's 48 kHz stereo float to what the Qualcomm front end takes (S16).
+# hw:0,0 is the MultiMedia1 front end (deep-buffer playback / audio-record).
+pcm.!default {
+  type asym
+  playback.pcm { type plug slave.pcm "hw:0,0" }
+  capture.pcm { type plug slave.pcm "hw:0,0" }
+}
+ctl.!default { type hw card 0 }

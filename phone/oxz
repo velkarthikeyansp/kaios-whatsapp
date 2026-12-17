@@ -1,0 +1,6 @@
+#!/system/bin/sh
+# Run oxidezap-cli against the boot-started daemon (same folders as start.sh).
+# Usage: /data/local/oxidezap/oxz status | chats list | send text --to ... "hi"
+D=/data/local/oxidezap
+export HOME=$D/home XDG_RUNTIME_DIR=$D/run TMPDIR=$D/tmp
+exec $D/oxidezap-cli "$@"

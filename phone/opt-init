@@ -1,0 +1,6 @@
+#!/system/bin/sh
+# Boot hook: /system/etc/init.qcom.post_boot.sh runs "/data/opt/init &" once
+# boot completes (the ###bootstrap### line). Give the network a moment, then
+# start oxidezapd; the daemon retries its connection on its own anyway.
+sleep 20
+/data/local/oxidezap/start.sh >> /data/local/oxidezap/boot.log 2>&1

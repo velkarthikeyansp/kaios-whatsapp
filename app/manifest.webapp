@@ -1,0 +1,50 @@
+{
+  "version": "1.7.3",
+  "name": "OxideZap",
+  "description": "WhatsApp client for the local oxidezapd daemon",
+  "launch_path": "/index.html",
+  "origin": "app://oxidezap.local",
+  "type": "privileged",
+  "icons": {
+    "56": "/icon56.png",
+    "112": "/icon112.png"
+  },
+  "developer": {
+    "name": "local"
+  },
+  "permissions": {
+    "desktop-notification": {},
+    "alarms": {},
+    "geolocation": {},
+    "systemXHR": {},
+    "audio-capture": {},
+    "audio-channel-content": {},
+    "device-storage:sdcard": {
+      "access": "readwrite"
+    },
+    "device-storage:pictures": {
+      "access": "readwrite"
+    },
+    "device-storage:videos": {
+      "access": "readwrite"
+    },
+    "device-storage:music": {
+      "access": "readwrite"
+    }
+  },
+  "messages": [
+    {
+      "notification": "/index.html"
+    },
+    {
+      "alarm": "/index.html"
+    }
+  ],
+  "locales": {
+    "en-US": {
+      "name": "OxideZap",
+      "description": "WhatsApp client for the local oxidezapd daemon"
+    }
+  },
+  "default_locale": "en-US"
+}
