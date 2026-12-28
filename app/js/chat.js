@@ -1,5 +1,5 @@
 /*
- * OxideZap for KaiOS: the conversation screen.
+ * Wabi for KaiOS: the conversation screen.
  *
  * The composer has focus by default. Up from the composer selects the newest
  * message; Up/Down then walk messages (long ones scroll first); Down past the
@@ -60,9 +60,59 @@
     net.request('list_messages', { chat_jid: jid, limit: PAGE }, function (err, d) {
       var w = asking[jid];
       delete asking[jid];
-      if (!err) keepRecent(jid, (d.messages || []).slice());
+      if (!err) { d.messages = withForwards(jid, d); keepRecent(jid, d.messages.slice()); }
       w.forEach(function (f) { f(err, d); });
     });
+  }
+
+  // ---------------------------------------------------------------- forwarded copies
+  // The daemon sends a forward but does not store our copy, so it would never
+  // show in the chat. The app keeps the newest of its own forwards and adds them
+  // to what the daemon lists. _src names the original, which has the media.
+  var fwds = Z.load('fwd', []), FWDS = 100;
+
+  function sameChat(a, b) {
+    return a === b || !Z.isGroupJid(a) && !!Z.phoneOf(a) && Z.phoneOf(a) === Z.phoneOf(b);
+  }
+
+  function keepForward(m, jid, d) {
+    var copy = {
+      id: d.id, chat_jid: jid, sender_jid: net.ownJid(), from_me: true, timestamp_ms: d.timestamp_ms || Date.now(),
+      text: m.text || null, kind: m.kind, status: 'sent', reply_to_id: null, reactions: [], _fwd: true,
+      _src: m._src || { chat_jid: m.chat_jid, id: m.id }
+    };
+    if (m.media) copy.media = { mime_type: m.media.mime_type, filename: m.media.filename, size_bytes: m.media.size_bytes };
+    if (m.poll) copy.poll = m.poll;
+    fwds.push(copy);
+    if (fwds.length > FWDS) fwds.shift();
+    Z.save('fwd', fwds);
+    forgetRecent(jid);
+    return copy;
+  }
+  function dropForward(id) {
+    fwds = fwds.filter(function (f) { return f.id !== id; });
+    Z.save('fwd', fwds);
+  }
+
+  // The newest forward to each chat, for the chat list: it does not know them.
+  Z.chat.forwards = function () {
+    var by = {};
+    fwds.forEach(function (f) { if (!by[f.chat_jid] || by[f.chat_jid].timestamp_ms <= f.timestamp_ms) by[f.chat_jid] = f; });
+    return Object.keys(by).map(function (jid) { return by[jid]; });
+  };
+  Z.chat.lastForward = function (jid) {
+    var best = null;
+    fwds.forEach(function (f) { if (sameChat(f.chat_jid, jid) && (!best || f.timestamp_ms >= best.timestamp_ms)) best = f; });
+    return best;
+  };
+
+  // A page of messages plus our forwards from the same stretch of time.
+  function withForwards(jid, d) {
+    var list = d.messages || [], ids = {}, oldest = d.next_cursor ? Infinity : 0;
+    list.forEach(function (m) { ids[m.id] = true; if (d.next_cursor) oldest = Math.min(oldest, m.timestamp_ms); });
+    return list.concat(fwds.filter(function (f) {
+      return !ids[f.id] && f.timestamp_ms >= oldest && sameChat(f.chat_jid, jid);
+    }).map(function (f) { return JSON.parse(JSON.stringify(f)); }));
   }
 
   // The selection rests on this chat: it is likely the next one to open.
@@ -119,11 +169,8 @@
     this.input.rows = 1;
     this.input.maxLength = 4096;
     this.input.placeholder = 'Message';
-    this.input.addEventListener('input', function () { self.fit(); self.typing(); });
+    this.input.addEventListener('input', function () { self.fit(); self.typing(); self.centre(); });
     this.tbox.appendChild(this.input);
-    var mic = Z.el('span', 'mic');
-    mic.appendChild(Z.icon('mic'));
-    this.tbox.appendChild(mic);
     root.appendChild(this.box);
     root.appendChild(this.bar);
     root.appendChild(this.tbox);
@@ -171,6 +218,7 @@
     Z.off('ev:presence_changed', this.onPresence);
     Z.off('ready', this.onReady);
     document.removeEventListener('visibilitychange', this.onVis);
+    this.letGo();
     clearTimeout(this.typingTimer);
     clearTimeout(this.presenceTimer);
     clearTimeout(this.readTimer);
@@ -201,7 +249,7 @@
     if (!net.ready) return;
     newest(this.jid, function (err, d) {
       if (!self.msgs) return;
-      if (err) { ui.fail('Messages', err); return; }
+      if (err) { if (err.code !== 'offline') ui.fail('Messages', err); return; }   // offline: 'ready' loads again
       var old = self.msgs, oldById = self.byId, selId = self.selId(), fresh = d.messages || [], last = 0;
       self.loaded = true;
       self.msgs = [];
@@ -258,7 +306,7 @@
       if (err) { if (go) ui.fail('Older messages', err); self.render('keep'); return; }
       self.cursor = d.next_cursor || null;
       self.hasOlder = !!self.cursor && (d.messages || []).length > 0;
-      self.add(d.messages || []);
+      self.add(withForwards(self.jid, d).filter(function (m) { return !m._fwd || !self.byId[m.id]; }));
       // Select the message just above the one that was first.
       var idx = self.indexOf(firstId);
       go = go && (self.sel <= 0 || selId === firstId);
@@ -283,7 +331,7 @@
       if (err) { ui.fail('Messages', err); self.render(); return; }
       self.cursor = d.next_cursor || null;
       self.hasOlder = !!self.cursor && (d.messages || []).length > 0;
-      self.add(d.messages || []);
+      self.add(withForwards(self.jid, d).filter(function (m) { return !m._fwd || !self.byId[m.id]; }));
       self.seek(id, pages - 1);
     });
   };
@@ -353,10 +401,10 @@
   ChatView.prototype.markRead = function () {
     var self = this;
     if (!Z.settings.readReceipts || document.hidden || !this.msgs || !net.ready) return;
-    var newest = null, unseen = false;
+    var newest = null, unseen = false, last = this.msgs.length ? this.msgs[this.msgs.length - 1].timestamp_ms : 0;
     for (var i = this.msgs.length - 1; i >= 0; i--) {
       var m = this.msgs[i];
-      if (m._tmp) continue;
+      if (!Z.chats.readable(m)) continue;
       if (!newest) newest = m;
       if (!m.from_me) { unseen = m.id !== this.readThrough; break; }
     }
@@ -371,7 +419,7 @@
         }
         self.chat.unread_count = 0;
         self.chat.manually_unread = false;
-      });
+      }, last);
     }, 600);
   };
 
@@ -532,7 +580,7 @@
       metaEl.appendChild(Z.tick(m.status));
     }
     // Floated after the text: on its last line when it fits, else below it.
-    (textEl || b).appendChild(metaEl);
+    if (m.kind !== 'system') (textEl || b).appendChild(metaEl);   // notices stay one quiet line
     row.appendChild(b);
     if (m.reactions && m.reactions.length) {
       var counts = {}, order = [];
@@ -650,6 +698,44 @@
     return true;
   };
 
+  // The centre key is SEND with text and the microphone without.
+  ChatView.prototype.centre = function () {
+    var has = !!this.input.value.trim();
+    if (has !== this.hasText) { this.hasText = has; ui.refresh(); }
+  };
+
+  // OK in the composer: let go and it sends, hold it and Kaizen listens. So the
+  // send waits for the key to come up. A repeat without a press of our own is
+  // the key that opened this chat, still down.
+  var HOLD = 2000;
+  ChatView.prototype.press = function (e) {
+    var self = this;
+    if (e && e.repeat || this.holding) return;
+    this.holding = setTimeout(function () {
+      self.holding = null;
+      if (self.msgs && ui.top() === self && self.sel < 0 && !self.rec) self.dictate();
+    }, HOLD);
+  };
+  ChatView.prototype.keyup = function (k) {
+    if (k !== 'Enter' || !this.holding) return;
+    this.letGo();
+    if (this.sel >= 0 || this.rec) return;
+    if (this.input.value.trim()) this.submit(); else ui.toast('Hold OK to speak', 1500);
+  };
+  ChatView.prototype.letGo = function () { clearTimeout(this.holding); this.holding = null; };
+
+  // Speak instead of typing: Kaizen listens and its words land at the cursor.
+  ChatView.prototype.dictate = function () {
+    var self = this, input = this.input;
+    if (input.value) Z.save('draft.' + this.jid, input.value);   // the phone may close us meanwhile
+    ui.dictate(function (text) {
+      if (!self.msgs) return Z.save('draft.' + self.jid, (Z.load('draft.' + self.jid, '') + ' ' + text).trim());
+      self.sel = -1;
+      self.insertText(ui.spaced(input, text));
+      self.render();
+    }, function () { if (self.msgs && ui.top() === self && self.sel < 0) self.focusComposer(); });
+  };
+
   ChatView.prototype.focusComposer = function () {
     var input = this.input;
     this.fit();
@@ -704,7 +790,7 @@
   };
 
   // Soft keys (as in solid-telekram):
-  //   composer          +  ·  SEND  ·  ⋮
+  //   composer          +  ·  SEND (held: dictation; empty: microphone)  ·  ⋮
   //   message selected  ↓  ·  INFO / VIEW / PLAY / OPEN  ·  ⋮
   //   voice playing     Rewind  ·  PAUSE  ·  1.5x
   //   recording         Send  ·  PAUSE / RESUME  ·  Cancel
@@ -718,8 +804,9 @@
       }
       return ['ic:down', Z.media.verb(m) || (m.kind === 'poll' ? 'Vote' : 'Info'), 'ic:more'];
     }
-    if (this.mode) return ['Cancel', this.mode.type === 'edit' ? 'Save' : 'Send', 'ic:more'];
-    return ['ic:add', 'Send', 'ic:more'];
+    var say = !this.input.value.trim();
+    if (this.mode) return ['Cancel', say ? 'svg:mic' : this.mode.type === 'edit' ? 'Save' : 'Send', 'ic:more'];
+    return ['ic:add', say ? 'svg:mic' : 'Send', 'ic:more'];
   };
 
   ChatView.prototype.key = function (k, e) {
@@ -743,7 +830,7 @@
         this.down();
         return true;
       case 'Enter':
-        if (m) this.enter(m); else this.submit();
+        if (m) this.enter(m); else this.press(e);
         return true;
       case 'SoftLeft':
         if (m) this.toComposer();
@@ -995,30 +1082,32 @@
     if (pos == null) pos = v.length;
     input.value = v.slice(0, pos) + s + v.slice(pos);
     this.focusComposer();
+    this.centre();
     try { input.setSelectionRange(pos + s.length, pos + s.length); } catch (e) { /* ignore */ }
   };
 
-  // Insert: a grid of round icons (Emoji, Photo, Video, File, Audio, Voice,
-  // Location, Poll). Number keys pick directly.
+  // Insert: a grid of round icons (Contact, Emoji, Photo, Video, File,
+  // Audio, Voice, Location, Poll). Number keys pick directly.
   ChatView.prototype.insertMenu = function () {
     var self = this;
     ui.grid('Insert', [
-      { label: 'Emoji', svg: 'smile', color: '#e5a50a', run: function () { self.emoji(); } },
-      { label: 'Photo', svg: 'photo', color: '#e0457b', run: function () {
+      { label: 'Contact', svg: 'person', color: '#6f7f93', run: function () { Z.share.pickFor(self.chat); } },
+      { label: 'Emoji', svg: 'smile', color: '#b08d3c', run: function () { self.emoji(); } },
+      { label: 'Photo', svg: 'photo', color: '#a8606a', run: function () {
         Z.media.pickActivity(['image/*'], function (blob, name) { self.attach(blob, name, '', false); });
       } },
-      { label: 'Video', svg: 'video', color: '#8e5cd9', run: function () {
+      { label: 'Video', svg: 'video', color: '#7d6f93', run: function () {
         Z.media.pickActivity(['video/*'], function (blob, name) { self.attach(blob, name, '', false); });
       } },
-      { label: 'File', svg: 'file', color: '#f06a35', run: function () {
+      { label: 'File', svg: 'file', color: '#b8704a', run: function () {
         Z.media.browse(function (file, name, path) { self.attach(file, name, path, true); });
       } },
-      { label: 'Audio', svg: 'music', color: '#e24ca3', run: function () {
+      { label: 'Audio', svg: 'music', color: '#94677f', run: function () {
         Z.media.pickActivity(['audio/*'], function (blob, name, path) { self.attach(blob, name, path, true); });
       } },
-      { label: 'Voice', svg: 'mic', color: '#b5179e', run: function () { self.record(); } },
-      { label: 'Location', svg: 'place', color: '#1fa855', run: function () { Z.more.sendLocation(self.jid); } },
-      { label: 'Poll', svg: 'poll', color: '#f2a20c', run: function () { Z.more.newPoll(self.jid); } }
+      { label: 'Voice', svg: 'mic', color: '#5d7d86', run: function () { self.record(); } },
+      { label: 'Location', svg: 'place', color: '#5d7f5f', run: function () { Z.more.sendLocation(self.jid); } },
+      { label: 'Poll', svg: 'poll', color: '#8a7a55', run: function () { Z.more.newPoll(self.jid); } }
     ], {}, function (c) { c.run(); });
   };
 
@@ -1035,9 +1124,10 @@
     var self = this;
     var chat = this.chat;
     var items = [
+      this.group ? null : { label: 'Phone call', run: function () { Z.calls.phone(self.jid); } },
       { label: this.group ? 'Group info' : 'Contact info', run: function () { Z.info.open(chat); } },
       { label: 'Search in chat', run: function () { Z.more.searchMessages(self.jid); } },
-      this.group ? null : { label: 'Voice call', run: function () { Z.calls.start(self.jid, chat.name); } },
+      this.group ? null : { label: 'WhatsApp call', run: function () { Z.calls.start(self.jid, chat.name); } },
       { label: 'Voice message', run: function () { self.record(); } },
       this.sel >= 0 ? { label: 'Jump to latest', run: function () { self.toComposer(); } } : null,
       this.hasOlder ? { label: 'Load older messages', run: function () {
@@ -1047,27 +1137,27 @@
       this.mode ? { label: 'Cancel ' + this.mode.type, run: function () { self.setMode(null); } } : null
     ].concat(Z.chats.actions(chat, function (fields) {
       Z.each(fields, function (k, v) { chat[k] = v; });
-    }).filter(function (a) { return !/info$/.test(a.label); }));
+    }).filter(function (a) { return a && !/info$|^Phone call$/.test(a.label); }));
     ui.menu('Options', items);
   };
 
   ChatView.prototype.actions = function (m) {
     var self = this;
-    var canEdit = m.from_me && m.kind === 'text' && !m._tmp && Date.now() - m.timestamp_ms < 15 * 60000;
-    var live = m.kind !== 'revoked' && !m._tmp;
+    var canEdit = m.from_me && m.kind === 'text' && !m._tmp && !m._fwd && Date.now() - m.timestamp_ms < 15 * 60000;
+    var live = m.kind !== 'revoked' && !m._tmp, known = live && !m._fwd;   // the daemon does not have our forwards
     var mediaLabel = !m.media || !live ? null :
       /^image\//.test(Z.media.mimeOf(m)) && m.kind !== 'sticker' ? 'View photo' :
       /^(video|audio)\//.test(Z.media.mimeOf(m)) ? 'Play' : 'Open file';
     var items = [
       { label: 'Message info', run: function () { self.info(m); } },
-      live ? { label: 'Reply', run: function () { self.setMode('reply', m); self.toComposer(); } } : null,
+      known ? { label: 'Reply', run: function () { self.setMode('reply', m); self.toComposer(); } } : null,
       mediaLabel ? { label: 'Save to phone', run: function () {
         Z.media.blob(m, 30e6, function (err, blob) {
           if (err) return ui.fail('Download', err);
           Z.media.save(blob, Z.media.fileName(m));
         });
       } } : null,
-      live ? { label: 'React…', run: function () { self.react(m); } } : null,
+      known ? { label: 'React…', run: function () { self.react(m); } } : null,
       m.kind === 'poll' && live ? { label: 'Poll results / vote', run: function () { self.vote(m); } } : null,
       m.text ? { label: 'Copy text', run: function () { self.toComposer(); self.insertText(m.text); } } : null,
       live ? { label: 'Forward…', run: function () { self.forward(m); } } : null,
@@ -1086,7 +1176,14 @@
         self.toComposer();
         self.submit();
       } } : null,
-      !m._tmp ? { label: 'Delete…', run: function () { self.remove(m); } } : null,
+      m._fwd ? { label: 'Remove from this phone', run: function () {
+        dropForward(m.id);
+        self.msgs.splice(self.indexOf(m.id), 1);
+        delete self.byId[m.id];
+        if (self.sel >= self.msgs.length) self.sel = self.msgs.length - 1;
+        self.render('keep');
+      } } : null,
+      !m._tmp && !m._fwd ? { label: 'Delete…', run: function () { self.remove(m); } } : null,
       m._tmp && m.status === 'failed' ? { label: 'Remove', run: function () {
         self.msgs.splice(self.indexOf(m.id), 1);
         delete self.byId[m.id];
@@ -1112,12 +1209,16 @@
   };
 
   ChatView.prototype.forward = function (m) {
-    var self = this;
+    var src = m._src || { chat_jid: this.jid, id: m.id };
     Z.more.pickChat('Forward to', function (target) {
-      ui.req('forward_message', { source_chat_jid: self.jid, message_id: m.id, target_chat_jid: target.jid }, 'Forward', function () {
+      ui.toast('Forwarding…', 60000);
+      ui.req('forward_message', { source_chat_jid: src.chat_jid, message_id: src.id, target_chat_jid: target.jid }, 'Forward', function (d) {
+        keepForward(m, target.jid, d);
         ui.toast('Forwarded to ' + Z.clip(target.name || Z.jidUser(target.jid), 20));
-      });
-    });
+        ui.popTo(null);          // the photo or player it came from may be open
+        Z.chat.open(target);
+      }, 60000);
+    }, 'Forward');
   };
 
   ChatView.prototype.remove = function (m) {
@@ -1148,7 +1249,7 @@
       m.from_me ? ['Status', m.status] : null,
       ['Type', m.kind],
       m.media ? ['Attachment', (m.media.filename || Z.media.mimeOf(m)) + ', ' + Z.bytes(m.media.size_bytes)] : null,
-      m.media ? ['Downloaded', Z.media.has(m) ? 'Yes (cached by the daemon)' : 'No'] : null
+      m.media ? ['Downloaded', Z.media.has(m) ? 'Yes (kept on this phone)' : 'No'] : null
     ];
     (m.reactions || []).forEach(function (r) {
       lines.push(['Reaction', r.emoji + '  ' + Z.names.get(r.sender_jid)]);

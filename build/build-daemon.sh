@@ -100,7 +100,7 @@ cargo build --release --locked --target "$TARGET" \
 date +"build finished %F %T"
 
 OUT="$SRC/target/$TARGET/release"
-rm -rf "$DIST" && mkdir -p "$DIST"
+mkdir -p "$DIST" && rm -rf "$DIST/alsa"   # keep build-voip.sh's output
 cp "$OUT/oxidezapd" "$OUT/oxidezap-cli" "$DIST/"
 cp -r "$SYSROOT/share/alsa" "$DIST/alsa"
 file "$DIST/oxidezapd" "$DIST/oxidezap-cli" 2>/dev/null || true

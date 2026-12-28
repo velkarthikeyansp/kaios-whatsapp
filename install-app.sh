@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install (or update) the OxideZap app on a rooted Nokia 8110 4G over adb.
+# Install (or update) the Wabi app on a rooted Nokia 8110 4G over adb.
 # Run install-daemon.sh first.
 #
 # 1. Checks the scripts parse as ES5 (Gecko 48), if node is available.
@@ -9,12 +9,15 @@
 # 4. Registers it in /data/local/webapps/webapps.json (backed up under
 #    phone-backup/ first) with the phone UI stopped, then restarts the UI
 #    (about 20 s of black screen) and restores IP forwarding for VoWiFi.
+#
+# With --quick, steps 1 to 3 and then only the package is replaced: for updates
+# that change no permission. No black screen, and VoWiFi stays up.
 set -euo pipefail
 
 WORK="$(cd "$(dirname "$0")" && pwd)"
 APP="$WORK/app"
 ID="oxidezap.local"
-NAME="OxideZap"
+NAME="Wabi"
 DEST="/data/local/webapps/$ID"
 D=/data/local/oxidezap
 TOKEN_FILE="$D/run/oxidezap/web.token"
@@ -41,13 +44,25 @@ fi
 TOKEN="$(adb shell cat "$TOKEN_FILE" | tr -d '\r\n')"
 [ "${#TOKEN}" -ge 16 ] || { echo "could not read the token from $TOKEN_FILE" >&2; exit 1; }
 mkdir "$STAGE/app"
-cp -r "$APP"/{index.html,style.css,manifest.webapp,icon56.png,icon112.png,js} "$STAGE/app/"
+cp -r "$APP"/{index.html,style.css,manifest.webapp,icon56.png,icon112.png,js,lib} "$STAGE/app/"
 printf 'var OXZ_URL = "ws://127.0.0.1:9527/ws";\nvar OXZ_TOKEN = "%s";\n' "$TOKEN" > "$STAGE/app/config.js"
+# With oxz-voip, Android sets the audio path and no script has to confirm it.
+if adb shell "ls $D/oxz-voip 2>/dev/null" | grep -q oxz-voip; then
+  echo 'var OXZ_ANDROID_AUDIO = true;' >> "$STAGE/app/config.js"
+fi
 (cd "$STAGE/app" && zip -qr "$STAGE/application.zip" .)
 echo "package: $(stat -c %s "$STAGE/application.zip") bytes"
 
+# --quick: the app is installed already and its permissions have not changed.
+# The phone's own installer swaps the package; the phone UI keeps running.
+if [ "${1:-}" = --quick ]; then
+  "$WORK/tools/register-app.py" "$ID" "$STAGE/application.zip" --restart
+  echo "updated"; exit 0
+fi
+
 # 4. Register with the UI stopped. Restarting b2g also restarts netd, which
 # turns IP forwarding off; VoWiFi (IMS over IWLAN) needs it, so remember it.
+IMS=0; "$WORK/ims-state.sh" && IMS=1
 FWD=$(adb shell 'cat /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv6/conf/all/forwarding' | tr -d '\r' | tr '\n' ' ')
 adb shell stop b2g
 mkdir -p "$WORK/phone-backup"
@@ -89,7 +104,7 @@ python3 -I - "$STAGE/permissions.sqlite" "app://$ID^appId=$(cat "$STAGE/webapps.
 import sqlite3, sys, time
 db, origin = sys.argv[1], sys.argv[2]
 perms = ["desktop-notification", "alarms", "systemXHR", "audio-capture",
-         "audio-channel-content", "audio-channel-normal", "indexedDB",
+         "audio-channel-content", "audio-channel-normal", "indexedDB", "contacts-read",
          "device-storage:sdcard-read", "device-storage:sdcard-write", "device-storage:sdcard-create",
          "device-storage:pictures-read", "device-storage:pictures-write", "device-storage:pictures-create",
          "device-storage:videos-read", "device-storage:videos-write", "device-storage:videos-create",
@@ -117,5 +132,13 @@ if [ "$1" = 1 ] || [ "$2" = 1 ]; then
   sleep 20
   adb shell "echo $1 > /proc/sys/net/ipv4/ip_forward; echo $2 > /proc/sys/net/ipv6/conf/all/forwarding; echo 2 > /proc/sys/net/ipv6/conf/wlan0/accept_ra"
   echo "restored IP forwarding ($1 $2) for VoWiFi"
+fi
+# 6. Let Gecko's own installer see the package too, or Share in the phone's
+# Contacts app does not offer it.
+"$WORK/tools/register-app.py" "$ID" "$STAGE/application.zip" || echo "WARNING: not registered as a share target (above)"
+if [ "$IMS" = 1 ]; then
+  echo "waiting up to 4 minutes for VoWiFi to come back"
+  sleep 45  # the old tunnel lingers for some seconds before it drops
+  "$WORK/ims-state.sh" wait 180 || echo "WARNING: VoWiFi was up before and is not back yet. The modem can wait 10 minutes between tries; airplane mode on and off makes it retry at once."
 fi
 echo "installed; the phone UI is restarting. Look for '$NAME' in the app list."

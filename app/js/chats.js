@@ -1,5 +1,5 @@
 /*
- * OxideZap for KaiOS: chat list (home), archived list, chat search, and
+ * Wabi for KaiOS: chat list (home), archived list, chat search, and
  * the per-chat actions (pin, mute, archive, mark read/unread).
  */
 (function () {
@@ -24,7 +24,32 @@
     c.last_message_preview = Z.line(c.last_message_preview, 80);
     Z.names.put(c.jid, c.name);
     Z.chats.muted[c.jid] = c.is_muted;
+    settled(c);
+    var f = Z.chat.lastForward(c.jid);
+    if (f && f.timestamp_ms > (c.last_message_ts || 0)) {
+      c.last_message_ts = f.timestamp_ms;
+      c.last_message_preview = Z.line(Z.msgText(f), 80);
+    }
     return c;
+  }
+
+  // Chats we forwarded to that sit further down the daemon's list than its first
+  // page: they belong at the top. cb(items with those added)
+  function withForwarded(items, more, cb) {
+    var has = {}, last = more ? Infinity : 0, left;
+    items.forEach(function (c) { has[c.jid] = true; if (more && !c.is_pinned) last = Math.min(last, c.last_message_ts || 0); });
+    var want = Z.chat.forwards().filter(function (f) { return !has[f.chat_jid] && f.timestamp_ms > last; }).slice(-8);
+    left = want.length;
+    if (!left) return cb(items);
+    want.forEach(function (f) {
+      net.request('get_chat', { jid: f.chat_jid }, function (err, c) {
+        if (err && err.code === 'not_found') {
+          c = { jid: f.chat_jid, name: Z.names.get(f.chat_jid), is_group: Z.isGroupJid(f.chat_jid), unread_count: 0 };
+        }
+        if (c && c.jid && !has[c.jid] && !c.is_archived) { has[c.jid] = true; items.push(slim(c)); }
+        if (!--left) cb(items);
+      }, 10000);
+    });
   }
 
   function visible(c) { return !HIDDEN[c.jid]; }
@@ -43,13 +68,17 @@
     };
   }
   Z.chats.row = chatRow;
+  Z.chats.slim = slim;
+  Z.chats.withForwarded = withForwarded;
 
   function fetchPage(archived, offset, cb) {
     var p = { limit: PAGE, archived: !!archived };
     if (offset) p.offset = offset;
     net.request('list_chats', p, function (err, d) {
       if (err) return cb(err);
-      cb(null, (d.chats || []).filter(visible).map(slim), d.next_cursor || null);
+      var items = (d.chats || []).filter(visible).map(slim), next = d.next_cursor || null;
+      if (offset || archived) return cb(null, items, next);
+      withForwarded(items, !!next, function (all) { cb(null, all, next); });
     });
   }
 
@@ -80,12 +109,36 @@
     }
   }
 
+  // Reads just accepted, until the daemon's list shows them: jid -> [newest ms
+  // that was read, when to stop]. The list answers from the store, which can
+  // take a second or two to follow.
+  var justRead = {};
+  function settled(c) {
+    var r = justRead[c.jid];
+    if (!r) return c;
+    if (Date.now() > r[1] || (c.last_message_ts || 0) > r[0]) delete justRead[c.jid];
+    else { c.unread_count = 0; c.manually_unread = false; }
+    return c;
+  }
+
+  // Can a read name this message? Joins, leaves and other notices in groups
+  // are the daemon's own rows: it refuses a read that names one, even when it
+  // is the newest thing in the chat.
+  Z.chats.readable = function (m) { return !!m && !m._tmp && !m._fwd && m.kind !== 'system'; };
+
   // Mark a chat read. The daemon only accepts a read that names a message from
   // the chat's newest second (so it never swallows something unseen), so
   // without one (or when ours is stale) ask for the newest message first.
-  // cb(err)
-  Z.chats.markRead = function (jid, throughId, cb) {
-    cb = cb || function () {};
+  // cb(err); ms: the newest time on the screen, when the caller knows it
+  Z.chats.markRead = function (jid, throughId, cb, ms) {
+    var newestMs = ms || 0, done = cb || function () {};
+    cb = function (err) {
+      if (!err) {
+        justRead[jid] = [newestMs || Date.now(), Date.now() + 10000];
+        Z.emit('read', jid);
+      }
+      done(err);
+    };
     function send(id, retry) {
       var p = { chat_jid: jid };
       if (id) p.through_message_id = id;
@@ -94,11 +147,19 @@
         cb(err);
       }, 15000);
     }
-    function latest(retry) {
-      net.request('list_messages', { chat_jid: jid, limit: 3 }, function (err, d) {
+    // The newest message a read can name, looking past up to 4 pages of notices.
+    function latest(retry, before, pages) {
+      var p = { chat_jid: jid, limit: 20 };
+      if (before) p.before = before;
+      net.request('list_messages', p, function (err, d) {
         if (err) return cb(err);
-        var ms = (d.messages || []).slice().sort(function (a, b) { return a.timestamp_ms - b.timestamp_ms; });
-        send(ms.length ? ms[ms.length - 1].id : null, retry);
+        var best = null, all = d.messages || [];
+        all.forEach(function (m) {
+          newestMs = Math.max(newestMs, m.timestamp_ms);
+          if (Z.chats.readable(m) && (!best || m.timestamp_ms >= best.timestamp_ms)) best = m;
+        });
+        if (!best && all.length && d.next_cursor && (pages || 0) < 3) return latest(retry, d.next_cursor, (pages || 0) + 1);
+        send(best ? best.id : null, retry);
       }, 15000);
     }
     if (throughId) send(throughId, true); else latest(true);
@@ -115,6 +176,7 @@
     }
     var unread = c.unread_count > 0 || c.manually_unread;
     return [
+      c.is_group ? null : { label: 'Phone call', run: function () { Z.calls.phone(c.jid); } },
       { label: c.is_pinned ? 'Unpin' : 'Pin to top',
         run: function () { act('pin_chat', { chat_jid: c.jid, pin: !c.is_pinned }, c.is_pinned ? 'Unpinned' : 'Pinned', { is_pinned: !c.is_pinned }); } },
       c.is_muted
@@ -137,7 +199,7 @@
               if (after) after({ unread_count: 0, manually_unread: false });
             });
           } }
-        : { label: 'Mark as unread', run: function () { act('mark_unread', { chat_jid: c.jid }, 'Marked unread', { manually_unread: true }); } },
+        : { label: 'Mark as unread', run: function () { delete justRead[c.jid]; act('mark_unread', { chat_jid: c.jid }, 'Marked unread', { manually_unread: true }); } },
       { label: c.is_group ? 'Group info' : 'Contact info', run: function () { Z.info.open(c); } }
     ];
   };
@@ -153,7 +215,7 @@
     var cacheKey = 'chats';
     var home = !archived;
     var list = new ui.List({
-      title: archived ? 'Archived' : 'OxideZap',
+      title: archived ? 'Archived' : 'Wabi',
       header: home ? 'none' : 'plain',
       filter: home,
       tabs: home ? { names: TABS, index: 0, change: function (i) {
@@ -174,7 +236,7 @@
       row: chatRow,
       noWrap: true,
       fetch: function (q, cb) {
-        if (!net.ready) return cb({ message: 'Connecting…' });
+        if (!net.ready) return cb({ message: 'Loading…' });
         if (archived) {
           fetchArchived(q, function (err, items) {
             if (err) return cb(err);
@@ -290,11 +352,18 @@
       }, 250);
     }
     function onReady() { list.reload(true); }
+    // A chat was read: take its badge off now.
+    function onRead(jid) {
+      patch(list, jid, { unread_count: 0, manually_unread: false });
+      if (list.ul) list.setItems(list.all, true);
+    }
+    Z.on('read', onRead);
     Z.on('ev:chat_updated', onChat);
     Z.on('ready', onReady);
     list.destroy = function () {
       Z.off('ev:chat_updated', onChat);
       Z.off('ready', onReady);
+      Z.off('read', onRead);
     };
     list.o.resume = function () { if (net.ready) list.reload(true); };
     return list;

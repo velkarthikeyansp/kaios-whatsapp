@@ -1,5 +1,5 @@
 /*
- * OxideZap for KaiOS: WhatsApp voice calls.
+ * Wabi for KaiOS: WhatsApp voice calls.
  *
  * The app's own protocol has no call control, so this keeps a second, quiet
  * connection on the daemon's account protocol (the one the desktop app uses):
@@ -8,12 +8,12 @@
  * false so closing it never looks like the last window going away. Chat and
  * other updates on it are read and dropped.
  *
- * Audio is the daemon's: it plays and records on the phone's sound card. A
- * root helper on the phone (oxz-callaudio.sh) switches the earpiece, speaker
- * and mic on while the daemon holds the mic; earpiece or speaker comes from
+ * Audio is the daemon's, through a helper on the phone: oxz-voip, which plays
+ * and records through Android, or on a phone without it oxz-callaudio.sh,
+ * which switches the sound card's paths. Either takes earpiece or speaker from
  * oxidezap/route.txt in phone storage, which this file writes.
  *
- * Calls ring only while OxideZap is running (open or in the background).
+ * Calls ring only while Wabi is running (open or in the background).
  */
 (function () {
   'use strict';
@@ -204,7 +204,8 @@
   }
 
   // ---------------------------------------------------------------- audio route
-  // The phone's sound card cannot start the daemon's audio device until a
+  // With oxz-voip (OXZ_ANDROID_AUDIO) writing the route is all there is to do.
+  // Otherwise: the phone's sound card cannot start the daemon's audio device until a
   // mixer path is in place, and the daemon opens it the moment a call is
   // placed or answered. The root helper (oxz-callaudio.sh) sets that path when
   // asked through oxidezap/route.txt ("<mode> <token>") and answers in
@@ -252,6 +253,7 @@
   function arm(mode, cb) {
     writeRoute(mode, function (tok) {
       if (!tok) return cb(false);
+      if (typeof OXZ_ANDROID_AUDIO !== 'undefined' && OXZ_ANDROID_AUDIO) return cb(true);
       var t0 = Date.now();
       (function poll() {
         readAck(function (a) {
@@ -268,6 +270,25 @@
   calls.arm = arm;
 
   // ---------------------------------------------------------------- commands
+  // An ordinary call over the mobile network, through the phone's own dialler.
+  calls.phone = function (jid) {
+    function dial(n) {
+      if (typeof MozActivity === 'undefined') { ui.toast('Needs KaiOS'); return; }
+      var a = new MozActivity({ name: 'dial', data: { type: 'webtelephony/number', number: '+' + n } });
+      a.onerror = function () {
+        var e = a.error && a.error.name;
+        if (e && e !== 'ActivityCanceled') ui.toast('Phone call: ' + e, 3000);
+      };
+    }
+    var n = Z.digits(Z.phoneOf(jid));
+    if (n) return dial(n);
+    ui.toast('Finding the number…', 20000);      // the profile answer teaches it (core.js)
+    net.request('get_profile', { jid: jid }, function () {
+      n = Z.digits(Z.phoneOf(jid));
+      if (n) { ui.toast('Calling +' + n, 1500); dial(n); } else ui.toast('Their number is not known', 3000);
+    }, 20000);
+  };
+
   calls.start = function (jid, name) {
     if (!jid || Z.isGroupJid(jid)) { ui.toast('Group calls are not supported', 3000); return; }
     if (calls.stage()) { show(); return; }

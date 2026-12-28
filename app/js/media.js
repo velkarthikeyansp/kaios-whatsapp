@@ -1,5 +1,5 @@
 /*
- * OxideZap for KaiOS: profile photos, media (view, play, open, save, send)
+ * Wabi for KaiOS: profile photos, media (view, play, open, save, send)
  * and the voice recorder.
  *
  * How media moves (daemon web bridge, same port as the socket):
@@ -106,6 +106,17 @@
   };
 
   // cb(url) with '' when there is no photo (or photos are off).
+  // v2.0 learned to look at communities: ask again about groups without a photo.
+  if (Z.load('avRules', 0) < 2) {
+    avOrder = avOrder.filter(function (j) {
+      if (!Z.isGroupJid(j) || avCache[j][0]) return true;
+      delete avCache[j];
+      return false;
+    });
+    Z.save('av', avCache);
+    Z.save('avRules', 2);
+  }
+
   av.get = function (jid, cb) {
     if (!Z.settings.photos || !avAskable(jid)) return cb('');
     var e = avCache[jid];
@@ -149,6 +160,27 @@
   // avatar_ready events with the key of a small image in the media cache ('' =
   // no photo). Those events come with all the others, so the connection is
   // opened for a batch and closed soon after the last answer.
+  // A community's announcement group has no photo of its own: WhatsApp shows the
+  // community's. The hello on that connection says which group belongs where.
+  var parents = {};
+  function learnParents(text) {
+    var m;
+    try { m = JSON.parse(text); } catch (e) { return; }
+    (m.snapshot && m.snapshot.chats || []).forEach(function (c) {
+      var h = c.group_hierarchy;
+      if (h && h.role === 'subgroup' && h.kind === 'announcement' && h.parent_jid) parents[c.jid] = h.parent_jid;
+    });
+  }
+  function fromCommunity(jid) {
+    var up = parents[jid];
+    if (!up || up === jid) return gDone(jid, '', 2 * 864e5);
+    av.get(up, function () {
+      var e = avCache[up];
+      if (e && e[1] > Date.now()) gDone(jid, e[0], e[1] - Date.now());
+      else gDone(jid, '', 0);      // no answer yet: asked for again later
+    });
+  }
+
   var gWait = {}, gAsk = [], gSock = null, gOpen = false, gTimer = null, gIdle = null;
 
   function groupPhoto(jid, cb) {
@@ -208,7 +240,7 @@
     s.onmessage = function (ev) {
       // Only the first bytes name the frame; the rest can be a whole history.
       var text = String(ev.data), head = text.slice(0, 80);
-      if (head.indexOf('"type":"hello"') >= 0) { gOpen = true; return gSend(); }
+      if (head.indexOf('"type":"hello"') >= 0) { gOpen = true; learnParents(text); return gSend(); }
       if (head.indexOf('"type":"error"') >= 0) {
         Z.log('!!', 'group photos: ' + text.slice(0, 200));
         return gClose();
@@ -219,7 +251,8 @@
       try { m = JSON.parse(text); } catch (e) { return; }
       var v = m.event && (m.event.avatar_ready || m.event.avatar_failed);
       if (!v) { if (m.jid) gDone(m.jid, '', 0); return; }   // WhatsApp is offline
-      if (ready) gDone(v.jid, v.key ? 'key:' + v.key : '', 2 * 864e5);
+      if (ready && !v.key) fromCommunity(v.jid);
+      else if (ready) gDone(v.jid, 'key:' + v.key, 2 * 864e5);
       else gDone(v.jid, '', v.retryable ? 3600000 : 2 * 864e5);
     };
     s.onclose = function () { if (s === gSock) gClose(); };
@@ -228,7 +261,7 @@
 
   av.forget = function (jid) { if (avCache[jid]) avCache[jid][1] = 0; };
 
-  var COLORS = ['#00a884', '#53bdeb', '#ff8f6b', '#a685e2', '#f7b538', '#e26d9b', '#6bcbef', '#7ec46d'];
+  var COLORS = ['#5b8266', '#5f8a9a', '#b8704a', '#83739c', '#a98a3d', '#a8606a', '#4f7f80', '#7f8a4c'];
   function colorOf(jid) {
     var h = 0, s = String(jid || '');
     for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
@@ -308,7 +341,9 @@
   function dropHave(key) { delete have[key]; Z.save('have', have); }
   media.forgetAll = function () { have = {}; haveOrder = []; Z.save('have', have); };
 
-  media.keyOf = function (m) { return mine('oz-' + safe(m.id)); };
+  // A forward's file is the original's (see chat.js).
+  function srcOf(m) { return m._src || m; }
+  media.keyOf = function (m) { return mine('oz-' + safe(srcOf(m).id)); };
 
   // The type to treat a message's media as. The daemon reports some videos
   // (and WhatsApp's GIFs, which are MP4s) with their thumbnail's type,
@@ -333,7 +368,7 @@
     if (inflight[key]) { inflight[key].push(cb); return; }
     inflight[key] = [cb];
     net.request('download_media', {
-      chat_jid: m.chat_jid, message_id: m.id, destination: media.dir + '/' + key
+      chat_jid: srcOf(m).chat_jid, message_id: srcOf(m).id, destination: media.dir + '/' + key
     }, function (err, d) {
       if (!err) markHave(key, d.size_bytes || 1);
       var w = inflight[key];
@@ -366,7 +401,7 @@
   function fileName(m) {
     var f = m.media && m.media.filename;
     if (f) return f.replace(/[\/\\]/g, '_');
-    return 'OxideZap-' + safe(m.id).slice(0, 12) + extOf(media.mimeOf(m));
+    return 'Wabi-' + safe(m.id).slice(0, 12) + extOf(media.mimeOf(m));
   }
   media.fileName = fileName;
 
@@ -387,7 +422,7 @@
     ui.menu('Download failed', [
       { label: 'Try again', run: retry || function () { media.open(m); } },
       { label: 'Ask sender to re-upload', hint: 'For old or expired media', run: function () {
-        ui.req('retry_media', { chat_jid: m.chat_jid, message_id: m.id }, 'Re-upload', function () {
+        ui.req('retry_media', { chat_jid: srcOf(m).chat_jid, message_id: srcOf(m).id }, 'Re-upload', function () {
           ui.toast('Requested. Try again in a minute.', 3500);
         });
       } },
@@ -869,7 +904,13 @@
     this.info = Z.el('div', 'pinfo', media.has(this.m) ? 'Downloaded' : '');
     box.appendChild(this.info);
     root.appendChild(box);
+    if (this.isPdf() && media.has(this.m)) {
+      var self = this;
+      setTimeout(function () { if (self.state === 'ask') self.start(); }, 0);
+    }
   };
+
+  Prompt.prototype.isPdf = function () { return Z.pdf.is(media.mimeOf(this.m), this.m.media.filename); };
 
   Prompt.prototype.start = function () {
     var self = this;
@@ -883,6 +924,11 @@
       busy = false;
       if (self.state !== 'loading') return;        // cancelled
       if (err) { ui.pop(); return downloadFailed(self.m, err, function () { media.open(self.m, self.opts); }); }
+      if (self.isPdf()) {          // straight to the viewer, which can also save it
+        var name = fileName(self.m);
+        ui.pop();
+        return Z.pdf.open(b, name);
+      }
       self.blob = b;
       self.state = 'done';
       self.fill.style.width = '100%';
@@ -930,10 +976,10 @@
   // ---------------------------------------------------------------- phone storage
   function storageFor(type) {
     var t = String(type || '');
-    if (/^image\//.test(t)) return ['pictures', 'OxideZap/'];
-    if (/^video\//.test(t)) return ['videos', 'OxideZap/'];
-    if (/^audio\//.test(t)) return ['music', 'OxideZap/'];
-    return ['sdcard', 'downloads/OxideZap/'];
+    if (/^image\//.test(t)) return ['pictures', 'Wabi/'];
+    if (/^video\//.test(t)) return ['videos', 'Wabi/'];
+    if (/^audio\//.test(t)) return ['music', 'Wabi/'];
+    return ['sdcard', 'downloads/Wabi/'];
   }
 
   media.save = function (blob, name, cb) {
@@ -1027,7 +1073,7 @@
     var key = mine('u-' + (name ? safe(name) : Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36) + extOf(blob.type)));
     if (blob.size > 64 * 1048576) return cb({ message: 'Files over 64 MB cannot be sent' });
     xhr('PUT', media.url(key), { body: blob, timeout: 300000 }, function (err) {
-      if (err) return cb({ code: err.code, message: 'Upload to daemon failed (' + err.message + ')' });
+      if (err) return cb({ code: err.code, message: 'Upload failed (' + err.message + ')' });
       cb(null, media.dir + '/' + key, key);
     });
   };

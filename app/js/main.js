@@ -1,12 +1,12 @@
 /*
- * OxideZap for KaiOS: start-up, connection banner, notifications,
+ * Wabi for KaiOS: start-up, connection banner, notifications,
  * background checks (mozAlarms) and online presence.
  */
 (function () {
   'use strict';
 
   var ui = Z.ui, net = Z.net;
-  Z.VERSION = '1.7.4';
+  Z.VERSION = '2.5.0';
 
   // ---------------------------------------------------------------- banner
   var linkProblem = '', waProblem = '', syncText = '', syncTimer = null;
@@ -16,19 +16,29 @@
   }
 
   Z.on('link', function (l) {
-    linkProblem = {
-      connecting: 'Connecting to daemon…',
-      closed: l.refused ? 'Daemon refused: ' + l.refused : 'Daemon offline · retrying',
-      no_token: 'No daemon token: reinstall the app'
-    }[l.state] || '';
+    // Connecting and reconnecting happen quietly. Only something the user has
+    // to act on gets a banner; a link that stays down shows as a small dot.
+    linkProblem = l.state === 'no_token' ? 'Setup is incomplete: install the app again' : '';
+    if (l.state === 'open') quiet(true);
+    else quiet(false);
     banner();
   });
+
+  var DOWN_AFTER = 45000, downTimer = null;
+  function quiet(up) {
+    if (up) {
+      clearTimeout(downTimer);
+      downTimer = null;
+      document.documentElement.classList.remove('offline');
+    } else if (!downTimer) {
+      downTimer = setTimeout(function () { document.documentElement.classList.add('offline'); }, DOWN_AFTER);
+    }
+  }
 
   Z.on('status', function (s) {
     var st = String(s.state || '').toLowerCase();
     waProblem = st === 'connected' ? '' : st === 'logged_out' ? 'Logged out · Settings → WhatsApp account' :
-      Z.login && Z.login.kind() === 'unpaired' ? 'Not linked · Settings → WhatsApp account' :
-      'WhatsApp: ' + st;
+      Z.login && Z.login.kind() === 'unpaired' ? 'Not linked · Settings → WhatsApp account' : '';
     if (s.name) Z.names.put(Z.bareJid(s.jid), 'You');
     banner();
   });
@@ -49,7 +59,9 @@
   Z.applyLook = function () {
     var root = document.documentElement;
     root.style.fontSize = (ROOT_PX[Z.settings.font] || 10) + 'px';
-    root.className = Z.settings.theme === 'dark' ? 'dark' : '';
+    root.classList.toggle('dark', Z.settings.theme === 'dark');
+    var bar = document.querySelector('meta[name="theme-color"]');
+    if (bar) bar.setAttribute('content', Z.settings.theme === 'dark' ? '#14130f' : '#f7f3ea');
   };
   Z.applyLook();   // now, not on load: no white flash in the dark theme
 
@@ -141,6 +153,7 @@
     if (document.hidden) {
       if (!Z.settings.notify) return;
       stack(m, chatName, text, group);
+      told(m.chat_jid);
     } else if (Z.chat.current !== m.chat_jid) {
       ui.toast(chatName + ': ' + Z.clip(text, 60), 3000);
       if (navigator.vibrate) navigator.vibrate(80);
@@ -169,13 +182,32 @@
   var bg = Z.bg = {};
   var seen = Z.load('seen', {});   // jid -> unread count already notified
 
+  var unread = {};                 // jid -> the daemon's latest unread count
+  var checkTimer = null;
+
+  // This chat's unread messages have been announced.
+  function told(jid) {
+    seen[jid] = Math.max(seen[jid] || 0, unread[jid] || 0);
+    clearTimeout(told.timer);
+    told.timer = setTimeout(function () { Z.save('seen', seen); }, 500);
+  }
+
+  // The daemon repeats every chat now and then, and sends what arrived while
+  // it was offline as counts too. So while hidden a higher count is not "seen":
+  // it is something to announce, unless the live message does so first.
   Z.on('ev:chat_updated', function (c) {
     if (!c || !c.jid) return;
-    seen[c.jid] = c.unread_count;
-    if (!c.unread_count && !c.manually_unread && stacked[c.jid]) notify.clear(c.jid);
+    unread[c.jid] = c.unread_count;
+    if (!document.hidden || c.unread_count < (seen[c.jid] || 0)) seen[c.jid] = c.unread_count;
+    else if (c.unread_count > (seen[c.jid] || 0) && !c.is_muted && c.jid !== 'status@broadcast') {
+      clearTimeout(checkTimer);
+      checkTimer = setTimeout(function () { bg.check(null, true); }, 4000);
+    }
+    if (!c.unread_count && !c.manually_unread) notify.clear(c.jid);
   });
 
-  bg.schedule = function () {
+  // minutes: only for the next one (default: the setting).
+  bg.schedule = function (minutes) {
     var alarms = navigator.mozAlarms;
     if (!alarms) return;
     try {
@@ -183,20 +215,22 @@
       all.onsuccess = function () {
         (all.result || []).forEach(function (a) { if (a.data && a.data.oxz) alarms.remove(a.id); });
         if (Z.settings.bgCheck) {
-          alarms.add(new Date(Date.now() + Z.settings.bgCheck * 60000), 'ignoreTimezone', { oxz: 1 });
+          alarms.add(new Date(Date.now() + (minutes || Z.settings.bgCheck) * 60000), 'ignoreTimezone', { oxz: 1 });
         }
       };
     } catch (e) { Z.log('!!', 'alarms: ' + e); }
   };
 
-  bg.check = function (done) {
+  // quick: called for a change just received, not by the alarm.
+  bg.check = function (done, quick) {
     function run() {
       net.request('list_chats', { limit: 25 }, function (err, d) {
         if (!err) {
           (d.chats || []).forEach(function (c) {
             var before = seen[c.jid] || 0;
+            unread[c.jid] = c.unread_count;
             if (c.unread_count > before && !c.is_muted && c.jid !== 'status@broadcast' && Z.settings.notify &&
-                Z.chat.current !== c.jid) {
+                document.hidden) {
               var n = c.unread_count;
               notify.show((c.name || Z.jidUser(c.jid)) + (n > 1 ? ' (' + n + ' messages)' : ''),
                 c.last_message_preview ? Z.line(c.last_message_preview, 120) : 'New message', c.jid, Z.avatar.cached(c.jid));
@@ -205,12 +239,38 @@
           });
           Z.save('seen', seen);
         }
-        bg.schedule();
+        if (!quick) bg.schedule();
         if (done) done();
       }, 30000);
     }
-    if (net.ready) run();
-    else Z.on('ready', function once() { Z.off('ready', once); run(); });
+    if (quick) { if (net.ready) run(); return; }
+    // By alarm: the phone may have just woken with WhatsApp not connected yet,
+    // and the daemon would only answer with what it had before. Stay awake and
+    // give it up to 45 s, then look anyway.
+    var locks = [], started = false, limit;
+    ['cpu', 'wifi'].forEach(function (k) {
+      try { locks.push(navigator.requestWakeLock(k)); } catch (e) { /* not available */ }
+    });
+    var after = done;
+    done = function () {
+      locks.forEach(function (l) { try { l.unlock(); } catch (e) { /* ignore */ } });
+      if (after) after();
+    };
+    function go() {
+      if (started) return;
+      started = true;
+      clearTimeout(limit);
+      Z.off('status', look);
+      if (net.ready) run();
+      else { bg.schedule(); done(); }
+    }
+    function look(s) {
+      // Queued messages follow the connection by a moment.
+      if (String(s && s.state || '').toLowerCase() === 'connected') setTimeout(go, 3000);
+    }
+    limit = setTimeout(go, 45000);
+    Z.on('status', look);
+    if (net.ready) net.request('get_status', null, function (err, s) { if (!err) look(s); });
   };
 
   var wokenByAlarm = false;
@@ -220,31 +280,35 @@
       navigator.mozSetMessageHandler('alarm', function () {
         bg.check(function () {
           // Started only for this check and still unseen: close to free RAM.
-          if (wokenByAlarm && document.hidden) setTimeout(function () { if (document.hidden) window.close(); }, 3000);
+          if (wokenByAlarm && document.hidden && !Z.settings.keepAwake) setTimeout(function () { if (document.hidden) window.close(); }, 3000);
         });
       });
     } catch (e) { /* not available */ }
   }
 
-  // ---------------------------------------------------------------- wake lock
-  // "Instant notifications": hold a CPU wake lock while in the background so
-  // the socket keeps delivering with the screen off. Costs battery.
-  var lock = null;
+  // ---------------------------------------------------------------- instant notifications
+  // On: Wabi stays running, hidden, after a check, and is started again soon
+  // after it was closed. Keeping the link up while the phone sleeps is
+  // oxz-wake's job (wake/oxz-wake.c); it reads this setting from phone storage.
   Z.wake = function () {
-    var want = Z.settings.keepAwake && document.hidden;
-    if (want && !lock && navigator.requestWakeLock) {
-      try { lock = navigator.requestWakeLock('cpu'); } catch (e) { Z.log('!!', 'wakelock: ' + e); }
-    } else if (!want && lock) {
-      try { lock.unlock(); } catch (e) { /* ignore */ }
-      lock = null;
+    var ds, word = Z.settings.keepAwake ? 'on' : 'off', FILE = 'oxidezap/instant.txt';
+    try { ds = navigator.getDeviceStorage && navigator.getDeviceStorage('sdcard'); } catch (e) { return; }
+    if (!ds) return;
+    function add() {
+      try { ds.addNamed(new Blob([word], { type: 'text/plain' }), FILE); } catch (e) { Z.log('!!', 'instant: ' + e); }
     }
+    // DeviceStorage cannot overwrite.
+    try { var d = ds.delete(FILE); d.onsuccess = d.onerror = add; } catch (e) { add(); }
   };
 
   // ---------------------------------------------------------------- lifecycle
   document.addEventListener('visibilitychange', function () {
-    Z.wake();
     Z.presence();
-    if (document.hidden) Z.save('seen', seen);
+    if (document.hidden) {
+      Z.save('seen', seen);
+      // Closing the app looks like this too: the alarm then brings it back.
+      if (Z.settings.keepAwake && Z.settings.bgCheck) bg.schedule(1);
+    }
     else wokenByAlarm = false;
   });
 
@@ -254,9 +318,11 @@
 
   window.addEventListener('load', function () {
     window.addEventListener('keydown', ui.onKey);
+    window.addEventListener('keyup', ui.onKeyUp);
     ui.push(Z.chats.list(false));
     net.connect();
     if (Z.settings.notify) notify.ask();
     if (Z.settings.bgCheck) bg.schedule();
+    if (!Z.load('instantFile', 0)) { Z.save('instantFile', 1); Z.wake(); }
   });
 })();

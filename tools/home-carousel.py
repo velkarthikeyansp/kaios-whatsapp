@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Put OxideZap in the middle of the KaiOS 2.5.4 home screen's left carousel.
+"""Put Wabi in the middle of the KaiOS 2.5.4 home screen's left carousel.
 
 The launcher builds that carousel from the `home.customization.sidemenu`
 setting, falling back to a built-in list (WhatsApp, Facebook, Telegram, Maps,
 YouTube; missing apps are dropped or replaced by KaiOS Store and Browser). It
-opens on the third entry. This writes the same list with OxideZap third,
+opens on the third entry. This writes the same list with Wabi third,
 through the phone's developer tools socket (the settings actor WebIDE uses),
 then restarts only the launcher process.
 
   tools/home-carousel.py          show the current setting
-  tools/home-carousel.py --apply  put OxideZap in the middle
+  tools/home-carousel.py --apply  put Wabi in the middle
 """
 import json, socket, subprocess, sys
 
@@ -17,7 +17,7 @@ NAME = "home.customization.sidemenu"
 VALUE = [
     {"name": "WahtsApp", "origin": "app://kaios.whatsapp.net"},   # (sic: the launcher's own spelling)
     {"name": "Facebook", "origin": "app://m.facebook.com"},
-    {"name": "OxideZap", "manifestURL": "app://oxidezap.local/manifest.webapp"},
+    {"name": "Wabi", "manifestURL": "app://oxidezap.local/manifest.webapp"},
     {"name": "Maps", "manifestURL": "https://www.google.com/maps/preview/pwa/kaios/manifest.webapp"},
     {"name": "YouTube", "manifestURL": "https://api.kaiostech.com/apps/manifest/6x6P4Ap7oCIzOW10hBpm"},
 ]
@@ -42,7 +42,10 @@ class RDP:
                 if len(rest) >= n:
                     self.buf = rest[n:]
                     return json.loads(rest[:n])
-            self.buf += self.s.recv(65536)
+            more = self.s.recv(65536)
+            if not more:                    # adb accepts even when the phone's socket is not up
+                raise ConnectionError("the phone closed the connection")
+            self.buf += more
 
     def ask(self, o):
         d = json.dumps(o).encode()

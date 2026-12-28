@@ -1,5 +1,5 @@
 /*
- * OxideZap for KaiOS: secondary screens. Contact and group info, contacts,
+ * Wabi for KaiOS: secondary screens. Contact and group info, contacts,
  * new chat / group, search, starred, groups, calls, status, profile,
  * settings, polls, location, and the chat picker.
  */
@@ -62,26 +62,89 @@
   };
 
   // ---------------------------------------------------------------- chat picker
-  more.pickChat = function (title, cb) {
+  // Laid out like the home screen: tabs, a search box and paging. A search
+  // looks through every chat and contact; a typed number can be used as it is.
+  more.pickChat = function (title, cb, ok) {
+    var cursor = null, tab = 0;
+    function chats(list) {
+      return (list || []).filter(function (c) { return c.jid !== 'status@broadcast'; }).map(Z.chats.slim);
+    }
+    function contacts(q, done) {
+      var p = { limit: 200 };
+      if (q) p.query = q;
+      net.request('list_contacts', p, function (err, d) {
+        if (err) return done(err, []);
+        done(null, (d.contacts || []).filter(function (c) { return /@s\.whatsapp\.net$/.test(c.jid); }).map(function (c) {
+          return { jid: c.jid, name: Z.names.contactName(c), is_group: false, _contact: c };
+        }).sort(function (a, b) { return a.name.localeCompare(b.name); }));
+      });
+    }
+    function number(q) {
+      var n = /^[+\d\s().-]+$/.test(q) ? Z.digits(q) : '', own = Z.jidUser(net.ownJid());
+      // Ten digits without a + are a local number: use our own country code.
+      if (n.length === 10 && q.charAt(0) !== '+' && own.length > 10) n = own.slice(0, own.length - 10) + n;
+      return n.length < 7 ? [] : [{ jid: 'tel:' + n, name: '+' + n, _number: n }];
+    }
     ui.push(new ui.List({
       title: title,
-      empty: 'No chats.',
-      row: Z.chats.row,
+      filter: true,
+      placeholder: 'Name or number',
+      tabs: { names: ['Chats', 'Groups', 'Contacts'], index: 0, change: function (i) {
+        tab = i;
+        this.all = this.items = [];
+        this.hasMore = false;
+        this.render();
+        this.reload();
+      } },
+      empty: function () { return ['No chats.', 'No groups.', 'No contacts.'][tab]; },
+      idOf: function (c) { return c.jid; },
+      noWrap: true,
+      row: function (c) {
+        return c._number ? { t: c.name, s: 'Send to this number', av: c.jid } :
+          c._contact ? contactRow(c._contact) : Z.chats.row(c);
+      },
       fetch: function (q, done) {
-        net.request('list_chats', { limit: 40 }, function (err, d) {
+        cursor = null;
+        if (tab === 2) return contacts(q, function (err, list) { done(err, list.concat(number(q)), false); });
+        if (!q && tab === 0) {
+          return net.request('list_chats', { limit: 30 }, function (err, d) {
+            if (err) return done(err);
+            cursor = d.next_cursor || null;
+            Z.chats.withForwarded(chats(d.chats), !!cursor, function (all) {
+              all.sort(function (a, b) { return (b.is_pinned ? 1 : 0) - (a.is_pinned ? 1 : 0) || (b.last_message_ts || 0) - (a.last_message_ts || 0); });
+              done(null, all, !!cursor);
+            });
+          });
+        }
+        // The daemon filters within the page it loads, so ask for a large one.
+        var p = { limit: 400 };
+        if (q) p.query = q;
+        net.request('list_chats', p, function (err, d) {
           if (err) return done(err);
-          var list = (d.chats || []).filter(function (c) { return c.jid !== 'status@broadcast'; });
-          list.unshift({ jid: '', name: 'Enter a phone number…', _number: true, last_message_preview: '' });
-          done(null, list, false);
+          var list = chats(d.chats);
+          if (tab === 1) return done(null, list.filter(function (c) { return c.is_group; }), false);
+          contacts(q, function (e2, people) {
+            var has = {};
+            list = list.slice(0, 100);
+            list.forEach(function (c) { has[c.jid] = has['+' + Z.phoneOf(c.jid)] = true; });
+            done(null, list.concat(people.filter(function (c) { return !has[c.jid] && !has['+' + Z.phoneOf(c.jid)]; }), number(q)), false);
+          });
+        }, 30000);
+      },
+      more: function (done) {
+        var seen = {};
+        this.all.forEach(function (c) { seen[c.jid] = true; });
+        net.request('list_chats', { limit: 30, offset: cursor }, function (err, d) {
+          if (err) return done(err);
+          cursor = d.next_cursor || null;
+          done(null, chats(d.chats).filter(function (c) { return !seen[c.jid]; }), !!cursor);
         });
       },
+      center: ok || 'Select',
       select: function (c) {
         ui.pop();
-        if (c._number) {
-          ui.prompt('Phone number', { type: 'tel', placeholder: 'Country code + number' }, function (v) {
-            resolveNumber(v, function (jid) { cb({ jid: jid, name: Z.jidUser(jid) }); });
-          });
-        } else cb(c);
+        if (c._number) resolveNumber(c._number, function (jid) { cb({ jid: jid, name: c.name, is_group: false }); });
+        else cb({ jid: c.jid, name: c.name || Z.jidUser(c.jid), is_group: Z.isGroupJid(c.jid) });
       },
       left: { label: 'Cancel', run: function () { ui.pop(); } }
     }));
@@ -98,7 +161,13 @@
     var view = ui.page(Z.names.get(jid), [['Loading', '…']], function () {
       return [
         { label: 'Send message', run: function () { openJid(jid, c && Z.names.contactName(c)); } },
-        { label: 'Voice call', run: function () { Z.calls.start(jid, Z.names.get(jid)); } },
+        { label: 'Phone call', run: function () { Z.calls.phone(jid); } },
+        { label: 'WhatsApp call', run: function () { Z.calls.start(jid, Z.names.get(jid)); } },
+        { label: 'Share contact…', run: function () {
+          var n = Z.digits(c && c.phone) || Z.digits(Z.phoneOf(jid));
+          if (!n) { ui.toast('Their number is not known'); return; }
+          Z.share.cards([{ name: c ? Z.names.contactName(c) : Z.names.get(jid), tels: ['+' + n], emails: [], org: '' }]);
+        } },
         photo ? { label: 'View photo', run: function () {
           ui.push(new Z.media.Viewer(null, photo, { title: Z.names.get(jid) }));
         } } : null,
@@ -384,7 +453,7 @@
       },
       fetch: fetch,
       select: function (m) {
-        if (!known(m)) { ui.toast('The daemon did not say which chat this is in; use Search in chat', 4000); return; }
+        if (!known(m)) { ui.toast('Could not tell which chat this is in; use Search in chat', 4000); return; }
         ui.pop();
         Z.chat.open({ jid: m.chat_jid, name: Z.names.get(m.chat_jid), is_group: Z.isGroupJid(m.chat_jid) }, { focusId: m.id });
       },
@@ -636,7 +705,7 @@
           Z.setSetting('bgCheck', BG[i]);
           Z.bg.schedule();
         } },
-      { t: 'Instant notifications', sw: 'keepAwake', s: function () { return 'Stay connected with the screen off; uses battery'; },
+      { t: 'Instant notifications', sw: 'keepAwake', s: function () { return 'Stays running in the background; uses some battery'; },
         run: function () { Z.setSetting('keepAwake', !Z.settings.keepAwake); Z.wake(); } },
       { t: 'Profile photos', sw: 'photos', s: function () { return 'In chat lists and info; uses data'; },
         run: function () { Z.setSetting('photos', !Z.settings.photos); } },
@@ -662,9 +731,9 @@
             : k === 'out' ? 'Logged out · link again' : k === 'unpaired' ? 'Not linked · link now' : 'unknown';
         }, run: function () { Z.login.accountMenu(); } },
       { t: 'Connection', s: function () { return net.status ? net.status.state : 'unknown'; }, run: connection },
-      { t: 'Storage', s: function () { return 'Daemon database and media cache'; }, run: storage },
+      { t: 'Storage', s: function () { return 'Database and media cache'; }, run: storage },
       { t: 'Protocol log', s: function () { return 'Last 60 frames'; }, run: function () { ui.page('Protocol log', Z.logText() || '(empty)'); } },
-      { t: 'About', s: function () { return 'OxideZap for KaiOS ' + Z.VERSION; }, run: about }
+      { t: 'About', s: function () { return 'Wabi for KaiOS ' + Z.VERSION; }, run: about }
     ];
     var list = new ui.List({
       title: 'Settings',
@@ -683,16 +752,16 @@
       ['WhatsApp', s.state],
       ['Account', s.name],
       ['Phone', s.phone],
-      ['Daemon link', net.ready ? 'Connected' : 'Not connected'],
+      ['Service', net.ready ? 'Connected' : 'Not connected'],
       ['Checking', '…']
     ]);
     net.request('doctor_check', null, function (err, d) {
-      if (err) { view.fill([['WhatsApp', s.state], ['Daemon link', net.ready ? 'Connected' : 'Not connected'], ['Health check', err.message]]); return; }
+      if (err) { view.fill([['WhatsApp', s.state], ['Service', net.ready ? 'Connected' : 'Not connected'], ['Health check', err.message]]); return; }
       view.fill([
         ['WhatsApp', d.connection_state],
         ['Account', s.name],
         ['Phone', s.phone],
-        ['Daemon', d.daemon_running ? 'Running' : 'Not running'],
+        ['Background service', d.daemon_running ? 'Running' : 'Not running'],
         ['Database', (d.database_ok ? 'OK, ' : 'Problem, ') + Z.bytes(d.database_bytes)],
         ['Media cache', Z.bytes(d.media_cache_bytes)]
       ]);
@@ -704,7 +773,7 @@
       ui.page('Storage', [
         ['Database', Z.bytes(d.database_bytes)],
         ['Media cache', Z.bytes(d.media_bytes) + ' in ' + d.media_files + ' files'],
-        'Photos, files and voice messages you open are cached by the daemon. Clearing frees phone storage; they download again when opened.'
+        'Photos, files and voice messages you open are kept on this phone. Clearing frees phone storage; they download again when opened.'
       ], [{ label: 'Clear media cache', run: function () {
         ui.confirm('Delete cached media files?', 'Clear', function () {
           ui.req('clear_media_cache', null, 'Clear cache', function () { Z.media.forgetAll(); ui.toast('Cleared'); });
@@ -715,11 +784,12 @@
 
   function about() {
     ui.page('About', [
-      ['App', 'OxideZap for KaiOS ' + Z.VERSION],
+      ['App', 'Wabi for KaiOS ' + Z.VERSION],
       ['Back end', 'oxidezapd on this phone, ws://127.0.0.1:9527'],
       ['Scope', 'Chats, groups, photos, video, voice messages, documents, polls, reactions, status, contacts, profile photos and notifications. Calls are not handled.'],
       'Keys',
       ['Chat list', 'Left/Right tabs · 1 next unread · 0 top'],
+      ['Dictate', 'Hold OK for 2 seconds in the message box to speak through Kaizen'],
       ['Chat', 'Up selects messages · Enter views, plays or opens · ⋮ message options · ↓ back to the composer'],
       ['Voice message', 'Rewind · Pause · speed 1x/1.5x/2x · Back stops'],
       ['Photo viewer', 'Enter/5 zoom · arrows pan · Options save, open, forward'],

@@ -1,5 +1,5 @@
 /*
- * OxideZap for KaiOS: linking this phone to WhatsApp, and linking it again
+ * Wabi for KaiOS: linking this phone to WhatsApp, and linking it again
  * after a logout.
  *
  * Follows the desktop app: when WhatsApp unlinks the phone, the old account is
@@ -155,7 +155,7 @@
     if (!view) return;
     if (login.kind() === 'out') {
       view.set('working', { note: 'Starting a new link…' });
-      if (!net.account) return fail('The daemon did not say which account this is. Reopen the app.');
+      if (!net.account) return fail('Could not tell which account this is. Reopen the app.');
       net.control({ request: 'relink_account', account: net.account }, function (err, m) {
         if (err) return fail(err.message);
         Z.log('--', 'relinked: account ' + m.account);
@@ -176,7 +176,7 @@
     (function check() {
       if (!view) return;
       if (net.ready) return fn();
-      if (++tries > 40) return fail('The daemon did not come back. Reopen the app.');
+      if (++tries > 40) return fail('The service did not come back. Reopen the app.');
       setTimeout(check, 500);
     })();
   }
@@ -257,7 +257,7 @@
           'To log this phone out of WhatsApp, use your main phone:',
           ['1', 'WhatsApp → Settings → Linked devices'],
           ['2', 'Select this phone (OxideZap) → Log out'],
-          'OxideZap then shows "Link WhatsApp". Your chats on this phone are kept.'
+          'Wabi then shows "Link WhatsApp". Your chats on this phone are kept.'
         ]);
       } },
       { label: 'Clear data and link again…', run: function () {

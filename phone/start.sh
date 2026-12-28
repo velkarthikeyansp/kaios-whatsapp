@@ -4,12 +4,24 @@
 D=/data/local/oxidezap
 cd "$D" || exit 1
 export HOME=$D/home XDG_RUNTIME_DIR=$D/run TMPDIR=$D/tmp RUST_LOG=${RUST_LOG:-info}
-# Call audio routing helper (see oxz-callaudio.sh); one copy.
+# Call audio. With oxz-voip installed the daemon runs it for each call and
+# Android routes the sound. Without it the daemon uses the sound card itself,
+# and oxz-callaudio.sh sets the mixer around calls; one copy of that.
 # (toolbox ps shows it only as "sh", so check the pid file's cmdline).
 P=$(cat $D/run/callaudio.pid 2>/dev/null)
-if ! grep -q callaudio /proc/${P:-0}/cmdline 2>/dev/null; then
+if [ -x $D/oxz-voip ]; then
+  export OXZ_VOIP_HELPER=$D/oxz-voip
+  if grep -q callaudio /proc/${P:-0}/cmdline 2>/dev/null; then
+    kill $P; sh $D/oxz-audio.sh off > /dev/null
+  fi
+elif ! grep -q callaudio /proc/${P:-0}/cmdline 2>/dev/null; then
   nohup sh $D/oxz-callaudio.sh >> $D/callaudio.log 2>&1 < /dev/null &
   echo $! > $D/run/callaudio.pid
+fi
+# Keeps WhatsApp reachable while the phone sleeps (wake/oxz-wake.c).
+if [ -x $D/oxz-wake ] && ! ps | grep -q "[o]xz-wake"; then
+  [ -f $D/wake.log ] && mv -f $D/wake.log $D/wake.log.1
+  nohup $D/oxz-wake $D/run/oxidezap/web.token >> $D/wake.log 2>&1 < /dev/null &
 fi
 if ps | grep -q "[o]xidezapd"; then
   echo "oxidezapd already running"; exit 0

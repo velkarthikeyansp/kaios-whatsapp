@@ -1,5 +1,5 @@
 /*
- * OxideZap for KaiOS: core helpers, daemon connection, name cache, settings.
+ * Wabi for KaiOS: core helpers, daemon connection, name cache, settings.
  *
  * Strict ES5 (Gecko 48): no arrow functions, classes, template strings,
  * let/const, async/await or modules. tools/check.sh enforces this.
@@ -34,6 +34,7 @@ var Z = window.Z = {};
     file: 'M5 2h9l5 5v15H5zM14 2v5h5M8 13h8M8 17h8',
     music: 'M9 18V5l11-2v13M6 15.5a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM17 13.5a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
     place: 'M12 22c-5-6-7-9-7-13a7 7 0 0 1 14 0c0 4-2 7-7 13zM12 6.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z',
+    person: 'M12 3a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9zM3 21c1-8 17-8 18 0',
     poll: 'M5 21V11M12 21V3M19 21v-7'
   };
   Z.icon = function (name) {
@@ -197,7 +198,7 @@ var Z = window.Z = {};
     theme: 'light',      // light | dark
     photos: true,        // profile photos in lists and info pages
     autoPhotos: true,    // fetch photos under 1 MB in chats without asking
-    keepAwake: false     // hold a CPU wake lock in the background (instant notifications)
+    keepAwake: true      // instant notifications: stay running, hidden (oxz-wake keeps the link up)
   };
   Z.settings = Z.load('settings', {});
   Z.each(DEFAULTS, function (k, v) { if (!(k in Z.settings)) Z.settings[k] = v; });
@@ -209,6 +210,12 @@ var Z = window.Z = {};
   if (!Z.settings.v || Z.settings.v < 3) {
     Z.settings.autoPhotos = true;
     Z.settings.v = 3;
+    Z.save('settings', Z.settings);
+  }
+  // v4: instant notifications became the default; oxz-wake made them cheap.
+  if (Z.settings.v < 4) {
+    Z.settings.keepAwake = true;
+    Z.settings.v = 4;
     Z.save('settings', Z.settings);
   }
   Z.setSetting = function (k, v) { Z.settings[k] = v; Z.save('settings', Z.settings); };

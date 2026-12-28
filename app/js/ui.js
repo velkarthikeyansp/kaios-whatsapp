@@ -1,5 +1,5 @@
 /*
- * OxideZap for KaiOS: screen stack, soft keys, and the shared widgets
+ * Wabi for KaiOS: screen stack, soft keys, and the shared widgets
  * (list, menu, prompt, confirm, text page, multi-picker, toast).
  *
  * A view is an object with:
@@ -81,6 +81,7 @@
     el.dataset.label = label;
     el.innerHTML = '';
     if (label.indexOf('ic:') === 0) el.appendChild(Z.el('i', 'ic ic-' + label.slice(3)));
+    else if (label.indexOf('svg:') === 0) el.appendChild(Z.icon(label.slice(4)));
     else el.textContent = label;
   }
 
@@ -158,6 +159,44 @@
     }
     if (handled) e.preventDefault();
     // Unhandled Back on the root view: let KaiOS close the app.
+  };
+
+  // Only views that tell a press from a hold care about the key coming up.
+  ui.onKeyUp = function (e) {
+    var top = ui.top();
+    if (top && top.keyup) top.keyup(ui.keyOf(e), e);
+  };
+
+  // ---------------------------------------------------------------- dictation
+  // Speech to text by Kaizen, through the same voice-input activity the
+  // keyboard uses. cb(text); after() runs when it ends either way.
+  var listening = false;
+  ui.dictate = function (cb, after) {
+    if (listening) return;
+    if (typeof MozActivity === 'undefined') { ui.toast('Dictation needs KaiOS'); return; }
+    var a;
+    function end() { listening = false; if (after) after(); }
+    try { a = new MozActivity({ name: 'voice-input', data: { type: 'text' } }); }
+    catch (e) { Z.log('!!', 'voice-input: ' + e); ui.toast('Could not open Kaizen'); return; }
+    listening = true;
+    a.onsuccess = function () {
+      var r = a.result, text = String((r && typeof r === 'object' ? r.text : r) || '').trim();
+      if (text) cb(text);
+      end();
+    };
+    a.onerror = function () {
+      var e = a.error && a.error.name;
+      if (e === 'NO_PROVIDER') ui.toast('Install Kaizen to dictate', 3500);
+      else if (e && !/cancel/i.test(e)) { Z.log('!!', 'voice-input: ' + e); ui.toast('Kaizen could not listen, try again', 3000); }
+      end();
+    };
+  };
+
+  // Spoken words with a space where they join what is already typed.
+  ui.spaced = function (input, text) {
+    var v = input.value, at = input.selectionStart;
+    if (at == null) at = v.length;
+    return (at > 0 && !/\s/.test(v.charAt(at - 1)) ? ' ' : '') + text + (at < v.length && !/\s/.test(v.charAt(at)) ? ' ' : '');
   };
 
   // ---------------------------------------------------------------- toast
@@ -315,6 +354,7 @@
    *   select(item, i)    Enter
    *   left/right         {label, run(item, i)} soft keys
    *   center             Enter label (default 'Select')
+   *   placeholder        the search box's hint
    *   filter             true: show a search box (local filter, or fetch(query))
    *   key(k, item, i)    extra keys -> true if handled
    *   empty              text when empty
@@ -357,7 +397,7 @@
       var wrap = this.wrap = Z.el('li', 'search');
       this.input = Z.el('input', 'filter');
       this.input.type = 'text';
-      this.input.placeholder = 'Search';
+      this.input.placeholder = this.o.placeholder || 'Search';
       this.input.addEventListener('input', function () { self.onQuery(); });
       wrap.appendChild(this.input);
       this.ul.appendChild(wrap);
@@ -414,6 +454,7 @@
       if (gen !== self.gen || q !== self.query) return;
       self.loading = false;
       if (err) {
+        if (self.items.length) return;      // keep showing what is there
         var why = ui.friendly(err);
         self.emptyEl.textContent = why.charAt(0).toUpperCase() + why.slice(1);
         self.emptyEl.classList.remove('hidden');
@@ -732,7 +773,7 @@
   };
 
   // ---------------------------------------------------------------- prompt
-  // opts: {value, type ('text'|'tel'|'number'), placeholder, ok, allowEmpty, max}
+  // opts: {value, type ('text'|'tel'|'number'), placeholder, ok, allowEmpty, max, note, cancel()}
   ui.prompt = function (title, opts, cb) {
     opts = opts || {};
     var view = {
@@ -754,7 +795,7 @@
       resume: function () { this.input.focus(); },
       sk: function () { return ['Cancel', '', opts.ok || 'OK']; },
       key: function (k) {
-        if (k === 'SoftLeft' || k === 'Back') { ui.pop(); return true; }
+        if (k === 'SoftLeft' || k === 'Back') { ui.pop(); if (opts.cancel) opts.cancel(); return true; }
         if (k === 'Enter' || k === 'SoftRight') {
           var v = this.input.value.trim();
           if (!v && !opts.allowEmpty) return true;

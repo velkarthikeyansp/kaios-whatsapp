@@ -1,7 +1,7 @@
 {
-  "version": "1.7.4",
-  "name": "OxideZap",
-  "description": "WhatsApp client for the local oxidezapd daemon",
+  "version": "2.5.0",
+  "name": "Wabi",
+  "description": "A quiet place for your WhatsApp chats",
   "launch_path": "/index.html",
   "origin": "app://oxidezap.local",
   "type": "privileged",
@@ -16,6 +16,9 @@
     "desktop-notification": {},
     "alarms": {},
     "geolocation": {},
+    "contacts": {
+      "access": "readonly"
+    },
     "systemXHR": {},
     "audio-capture": {},
     "audio-channel-content": {},
@@ -32,6 +35,22 @@
       "access": "readwrite"
     }
   },
+  "activities": {
+    "share": {
+      "filters": {
+        "type": ["text/vcard", "text/x-vcard", "text/directory"]
+      },
+      "disposition": "window",
+      "href": "/index.html"
+    },
+    "wabi-share": {
+      "filters": {
+        "type": ["text/vcard", "text/x-vcard", "text/directory"]
+      },
+      "disposition": "window",
+      "href": "/index.html"
+    }
+  },
   "messages": [
     {
       "notification": "/index.html"
@@ -42,8 +61,8 @@
   ],
   "locales": {
     "en-US": {
-      "name": "OxideZap",
-      "description": "WhatsApp client for the local oxidezapd daemon"
+      "name": "Wabi",
+      "description": "A quiet place for your WhatsApp chats"
     }
   },
   "default_locale": "en-US"

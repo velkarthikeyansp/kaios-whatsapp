@@ -1,0 +1,231 @@
+diff --git a/crates/audio/src/call_device.rs b/crates/audio/src/call_device.rs
+index fa07215..cd056b4 100644
+--- a/crates/audio/src/call_device.rs
++++ b/crates/audio/src/call_device.rs
+@@ -61,10 +61,15 @@ pub async fn open_call_audio() -> Result<(
+     // once rather than under a `cfg`. Nothing here reads them back: a cpal
+     // stream ends when its channel end goes and says so through the device
+     // itself, where a browser's graph has only the channels to go on.
+-    let (mic, speaker) =
+-        tokio::task::spawn_blocking(|| -> Result<_> { Ok((spawn_mic()?, spawn_speaker()?)) })
+-            .await
+-            .map_err(|e| anyhow!("audio setup task failed: {e}"))??;
++    let (mic, speaker) = tokio::task::spawn_blocking(|| -> Result<_> {
++        #[cfg(unix)]
++        if let Some(helper) = crate::call_helper::configured() {
++            return crate::call_helper::open(&helper);
++        }
++        Ok((spawn_mic()?, spawn_speaker()?))
++    })
++    .await
++    .map_err(|e| anyhow!("audio setup task failed: {e}"))??;
+     Ok((mic, speaker, crate::call_ending::CallAudioFacts::default()))
+ }
+ 
+diff --git a/crates/audio/src/call_helper.rs b/crates/audio/src/call_helper.rs
+new file mode 100644
+index 0000000..52b337a
+--- /dev/null
++++ b/crates/audio/src/call_helper.rs
+@@ -0,0 +1,187 @@
++//! Call audio through a helper process instead of cpal.
++//!
++//! For a phone whose sound card is owned by Android's audio service (KaiOS):
++//! this static build cannot load Android's libraries, so a small native
++//! program does the playing and recording and this hands it PCM. Chosen by
++//! `OXZ_VOIP_HELPER`, the program's path; `OXZ_VOIP_ROUTE` is passed to it as
++//! its one argument.
++//!
++//! One helper per call, on a socket that is its stdin. Both ways the socket
++//! carries 16 kHz mono S16LE and nothing else, after one `R` byte from the
++//! helper once its devices are open. Closing the socket ends it.
++
++use std::io::{Read as _, Write as _};
++use std::net::Shutdown;
++use std::os::fd::OwnedFd;
++use std::os::unix::net::UnixStream;
++use std::process::{Child, Command, Stdio};
++use std::time::Duration;
++
++use anyhow::{Context as _, Result, anyhow, ensure};
++use log::{info, warn};
++
++use crate::CALL_FRAME_SAMPLES as FRAME_SAMPLES;
++
++/// Ceiling on the helper opening its devices, as for a cpal stream.
++const START_TIMEOUT: Duration = Duration::from_secs(5);
++/// How long a helper gets to close its devices before it is killed: one that
++/// hangs would keep the microphone.
++const EXIT_TIMEOUT: Duration = Duration::from_secs(4);
++
++type Ends = (
++    async_channel::Receiver<Vec<i16>>,
++    async_channel::Sender<Vec<i16>>,
++);
++
++/// The helper this process was told to use, if any.
++pub(crate) fn configured() -> Option<std::ffi::OsString> {
++    std::env::var_os("OXZ_VOIP_HELPER").filter(|path| !path.is_empty())
++}
++
++/// Start the helper and wait for its devices. Blocking.
++pub(crate) fn open(program: &std::ffi::OsStr) -> Result<Ends> {
++    let (ours, theirs) = UnixStream::pair().context("call audio socket")?;
++    let mut command = Command::new(program);
++    command
++        .args(std::env::var_os("OXZ_VOIP_ROUTE"))
++        .stdin(Stdio::from(OwnedFd::from(theirs)))
++        .stdout(Stdio::null());
++    let mut child = command
++        .spawn()
++        .with_context(|| format!("start {}", program.display()))?;
++    // It holds our copy of the helper's end: while that is open, the helper
++    // dying would not read as end of stream here.
++    drop(command);
++
++    match handshake(&ours).and_then(|()| start_threads(ours)) {
++        Ok((ends, writer)) => {
++            info!("call audio through {}", program.display());
++            std::thread::spawn(move || {
++                let _ = writer.join();
++                reap(child);
++            });
++            Ok(ends)
++        }
++        Err(err) => {
++            let _ = child.kill();
++            let _ = child.wait();
++            Err(err)
++        }
++    }
++}
++
++fn handshake(socket: &UnixStream) -> Result<()> {
++    socket.set_read_timeout(Some(START_TIMEOUT))?;
++    let mut ready = [0u8; 1];
++    let mut reader = socket;
++    reader
++        .read_exact(&mut ready)
++        .map_err(|e| anyhow!("call audio helper did not open its devices: {e}"))?;
++    ensure!(ready == *b"R", "call audio helper answered {ready:?}");
++    socket.set_read_timeout(None)?;
++    Ok(())
++}
++
++fn start_threads(socket: UnixStream) -> Result<(Ends, std::thread::JoinHandle<()>)> {
++    // The depths the cpal bridge uses.
++    let (mic_tx, mic_rx) = async_channel::bounded::<Vec<i16>>(8);
++    let (speaker_tx, speaker_rx) = async_channel::bounded::<Vec<i16>>(64);
++
++    let reader = socket.try_clone().context("call audio socket")?;
++    std::thread::spawn(move || read_mic(reader, &mic_tx));
++    let writer = std::thread::spawn(move || write_speaker(socket, &speaker_rx));
++    Ok(((mic_rx, speaker_tx), writer))
++}
++
++/// Microphone to engine, until either side goes. Returning closes the channel,
++/// which is how the call learns that its microphone ended.
++fn read_mic(mut socket: UnixStream, mic: &async_channel::Sender<Vec<i16>>) {
++    let mut bytes = [0u8; FRAME_SAMPLES * 2];
++    while socket.read_exact(&mut bytes).is_ok() {
++        let frame = bytes
++            .as_chunks::<2>()
++            .0
++            .iter()
++            .map(|sample| i16::from_le_bytes(*sample))
++            .collect();
++        // Dropped when full: late audio is worth less than none.
++        if let Err(async_channel::TrySendError::Closed(_)) = mic.try_send(frame) {
++            return;
++        }
++    }
++}
++
++/// Engine to speaker, until the call drops its sender or the helper goes.
++fn write_speaker(mut socket: UnixStream, speaker: &async_channel::Receiver<Vec<i16>>) {
++    let mut bytes = Vec::with_capacity(FRAME_SAMPLES * 2);
++    while let Ok(frame) = speaker.recv_blocking() {
++        bytes.clear();
++        bytes.extend(frame.iter().flat_map(|sample| sample.to_le_bytes()));
++        if let Err(e) = socket.write_all(&bytes) {
++            warn!("call audio helper went away: {e}");
++            break;
++        }
++    }
++    speaker.close();
++    let _ = socket.shutdown(Shutdown::Write);
++}
++
++fn reap(mut child: Child) {
++    const STEP: Duration = Duration::from_millis(50);
++    let mut waited = Duration::ZERO;
++    while waited < EXIT_TIMEOUT {
++        match child.try_wait() {
++            Ok(None) => std::thread::sleep(STEP),
++            Ok(Some(status)) if status.success() => return,
++            Ok(Some(status)) => return warn!("call audio helper ended with {status}"),
++            Err(e) => return warn!("call audio helper: {e}"),
++        }
++        waited += STEP;
++    }
++    warn!("call audio helper did not exit; killing it");
++    let _ = child.kill();
++    let _ = child.wait();
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A script standing in for the helper.
++    fn helper(name: &str, body: &str) -> std::path::PathBuf {
++        use std::os::unix::fs::PermissionsExt as _;
++        let path = std::env::temp_dir().join(format!("oxz-helper-{}-{name}", std::process::id()));
++        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
++        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
++        path
++    }
++
++    #[test]
++    fn carries_audio_both_ways_and_ends_with_the_call() {
++        // Writes back what it is sent; stdin is the socket, so it is both ends.
++        let path = helper("echo", "printf R >&0; exec cat >&0");
++        let (mic, speaker) = open(path.as_os_str()).unwrap();
++        let frame: Vec<i16> = (0..FRAME_SAMPLES as i16).map(|n| n - 480).collect();
++        speaker.send_blocking(frame.clone()).unwrap();
++        assert_eq!(mic.recv_blocking().unwrap(), frame);
++        drop(speaker);
++        assert!(mic.recv_blocking().is_err(), "the microphone should end");
++        let _ = std::fs::remove_file(path);
++    }
++
++    #[test]
++    fn a_helper_that_cannot_open_its_devices_refuses_the_call() {
++        let path = helper("fail", "exit 1");
++        assert!(open(path.as_os_str()).is_err());
++        let _ = std::fs::remove_file(path);
++    }
++
++    #[test]
++    fn a_helper_that_dies_ends_both_directions() {
++        let path = helper("die", "printf R >&0; exit 1");
++        let (mic, speaker) = open(path.as_os_str()).unwrap();
++        assert!(mic.recv_blocking().is_err());
++        while speaker.send_blocking(vec![0; FRAME_SAMPLES]).is_ok() {}
++        let _ = std::fs::remove_file(path);
++    }
++}
+diff --git a/crates/audio/src/lib.rs b/crates/audio/src/lib.rs
+index ab67262..bd8158f 100644
+--- a/crates/audio/src/lib.rs
++++ b/crates/audio/src/lib.rs
+@@ -47,6 +47,9 @@ mod timescale;
+ /// than the refusal it used to be.
+ #[cfg(not(target_family = "wasm"))]
+ mod call_device;
++/// The same bridge through a helper process, where Android owns the devices.
++#[cfg(unix)]
++mod call_helper;
+ #[cfg(target_family = "wasm")]
+ mod web;
+ 
